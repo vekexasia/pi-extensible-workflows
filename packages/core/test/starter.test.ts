@@ -24,6 +24,25 @@ void test("starter prompt agent examples execute with a task and role", async ()
   }
 });
 
+void test("reviewLoop prompt normalizes args before invoking the registered function", async () => {
+  const source = readFileSync(new URL("../../starter/prompts/review-loop.md", import.meta.url), "utf8");
+  const script = /```javascript\n([\s\S]*?)\n```/.exec(source)?.[1];
+  assert.ok(script);
+  const calls: Record<string, unknown>[] = [];
+  const bridge = {
+    functions: { reviewLoop: { name: "reviewLoop" } },
+    function: async (_name: string, input: Record<string, unknown>) => {
+      calls.push(input);
+      return { pass: true, iterations: 1, devResult: "ok", review: { pass: true, findings: [] } };
+    },
+  };
+  await runWorkflow(script, "Build widget", bridge).result;
+  await runWorkflow(script, { task: "Build widget", maxIterations: 3, sharedReviewer: true }, bridge).result;
+  await assert.rejects(runWorkflow(script, {}, bridge).result, /reviewLoop requires a non-empty task/);
+  await assert.rejects(runWorkflow(script, " \t", bridge).result, /reviewLoop requires a non-empty task/);
+  assert.deepEqual(calls, [{ task: "Build widget" }, { task: "Build widget", maxIterations: 3, sharedReviewer: true }]);
+});
+
 function registerStarter() {
   resetWorkflowRegistry();
   beginWorkflowExtensionLoading();

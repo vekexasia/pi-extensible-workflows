@@ -60,7 +60,7 @@ export const reviewLoop = defineWorkflowFunction({
   },
   input: Type.Object(
     {
-      task: Type.String(),
+      task: Type.String({ minLength: 1, pattern: "\\S" }),
       maxIterations: Type.Optional(Type.Integer({ minimum: 1 })),
       sharedReviewer: Type.Optional(Type.Boolean()),
     },
