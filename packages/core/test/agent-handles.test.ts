@@ -343,6 +343,15 @@ return { scripted, first, second };`);
   assert.equal((current.openedInput[4] ?? "").split("first draft").length, 2);
 });
 
+void test("reviewLoop rejects missing or blank tasks before starting agents", async () => {
+  for (const [name, input] of [["missing", "{}"], ["empty", '{ task: "" }'], ["whitespace", '{ task: " \\t" }']] as const) {
+    const current = functionHost({ reviewLoop }, undefined, undefined, reviewerReplies([reviewSchemaReply(true, [])]));
+    const { result } = await runFunction(current, `review-loop-${name}`, `try { await reviewLoop(${input}); return "accepted"; } catch { return "rejected"; }`);
+    assert.equal(result, "rejected");
+    assert.equal(current.opened.length, 0);
+  }
+});
+
 void test("reviewLoop keeps one developer transcript, uses fresh reviewers, and stops on the first pass", async () => {
   const current = functionHost({ reviewLoop }, undefined, undefined, reviewerReplies([reviewSchemaReply(false, ["Fix A"]), reviewSchemaReply(true, [])]));
   const { result, run } = await runFunction(current, "review-loop-bridge", `return await reviewLoop({ task: "Build the widget", maxIterations: 5 });`);
