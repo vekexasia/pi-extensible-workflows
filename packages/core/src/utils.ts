@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { ERROR_CODES, LAUNCH_SNAPSHOT_IDENTITY_VERSION, WorkflowError, type JsonSchema, type JsonValue, type ModelSpec, type WorkflowErrorCode, type WorkflowExtensionSettings } from "./types.js";
 import { Minimatch } from "minimatch";
+import { Value } from "typebox/value";
+import type { TSchema } from "typebox";
 import { THINKING_LEVELS, type ThinkingLevel } from "./types.js";
 export class SerialLane {
   #tail: Promise<void> = Promise.resolve();
@@ -233,4 +235,52 @@ export function validateSchema(schema: unknown, at = "schema"): asserts schema i
   if (typeof schema.type !== "string" && !Array.isArray(schema.type) && schema.$ref === undefined && schema.anyOf === undefined && schema.oneOf === undefined && schema.allOf === undefined && schema.const === undefined && schema.enum === undefined) fail("INVALID_SCHEMA", `${at} has no JSON Schema shape`);
   if (schema.required !== undefined && (!Array.isArray(schema.required) || schema.required.some((key) => typeof key !== "string"))) fail("INVALID_SCHEMA", `${at}.required must be an array of strings`);
   if (schema.properties !== undefined && !object(schema.properties)) fail("INVALID_SCHEMA", `${at}.properties must be an object`);
+}
+function receivedTypeName(value: unknown): string {
+  if (value === null) return "null";
+  if (Array.isArray(value)) return "array";
+  return typeof value;
+}
+function valueAtInstancePath(input: unknown, instancePath: string): unknown {
+  let current: unknown = input;
+  for (const segment of instancePath.split("/").slice(1)) {
+    const key = segment.replaceAll("~1", "/").replaceAll("~0", "~");
+    if (typeof current !== "object" || current === null) return undefined;
+    current = (current as Record<string, unknown>)[key];
+  }
+  return current;
+}
+function expectedForValidationError(error: { keyword: string; message: string; params: object }): string {
+  const params = object(error.params) ? error.params : {};
+  const type = params.type;
+  if (typeof type === "string") return type;
+  if (Array.isArray(type) && type.every((candidate) => typeof candidate === "string")) return type.join(" | ");
+  if (error.keyword === "required" && Array.isArray(params.requiredProperties)) return `required properties ${params.requiredProperties.filter((key) => typeof key === "string").join(", ")}`;
+  if (typeof params.comparison === "string" && (typeof params.limit === "number" || typeof params.limit === "bigint")) return `${params.comparison} ${String(params.limit)}`;
+  if (typeof params.limit === "number" && error.keyword === "minLength") return `length >= ${String(params.limit)}`;
+  if (typeof params.limit === "number" && error.keyword === "maxLength") return `length <= ${String(params.limit)}`;
+  if (typeof params.limit === "number" && error.keyword === "minItems") return `at least ${String(params.limit)} items`;
+  if (typeof params.limit === "number" && error.keyword === "maxItems") return `at most ${String(params.limit)} items`;
+  if (error.keyword === "const") return "the constant value";
+  if (error.keyword === "enum") return "one of the allowed values";
+  if (error.keyword === "additionalProperties") return "no additional properties";
+  if (error.keyword === "pattern" && typeof params.pattern === "string") return `pattern ${params.pattern}`.slice(0, 80);
+  const message = sanitizeDisplayText(error.message).trim().replace(/^must\s+/, "").slice(0, 80);
+  return message || error.keyword;
+}
+/** One-line input-validation message naming the failing paths and expected/received types; never includes candidate values. */
+export function invalidInputMessage(schema: JsonSchema | TSchema, input: unknown, name: string): string {
+  let detail: string;
+  if (!object(input)) detail = `$: expected object, received ${receivedTypeName(input)}`;
+  else if (!jsonValue(input)) detail = `$: expected a JSON value, received ${receivedTypeName(input)}`;
+  else {
+    let errors: ReturnType<typeof Value.Errors>;
+    try { errors = [...Value.Errors(schema, input)]; } catch { errors = []; }
+    if (errors.length === 0) detail = `$: expected object matching the input schema, received ${receivedTypeName(input)}`;
+    else {
+      const shown = errors.slice(0, 3).map((error) => `${error.instancePath || "$"}: expected ${expectedForValidationError(error)}, received ${receivedTypeName(valueAtInstancePath(input, error.instancePath))}`);
+      detail = `${shown.join("; ")}${errors.length > 3 ? `; +${String(errors.length - 3)} more` : ""}`;
+    }
+  }
+  return sanitizeDisplayText(`Invalid input for ${name}: ${detail}`);
 }
