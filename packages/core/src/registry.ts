@@ -15,10 +15,10 @@ export type SubagentStatusObserver = (status: Readonly<SubagentStatus>, request:
 
 /**
  * Provenance is established by the registry from the code that is actually registering, never from the
- * caller-supplied `source` string (which any factory can set to another extension's path). An explicit
- * attributed-load context (see the well-known global hook below, for loaders that bracket each factory)
- * wins; otherwise attribution is read from the call stack: the frame Pi's loader invoked to run the
- * factory, or failing that (async or import-time registration) the first non-registry caller frame.
+ * caller-supplied `source` string (which any factory can set to another extension's path). There is no
+ * caller-settable attribution surface: attribution is read from the call stack: the frame Pi's loader
+ * invoked to run the factory, or failing that (async or import-time registration) the first
+ * non-registry caller frame.
  */
 const REGISTRY_MODULE_FILE = fileURLToPath(import.meta.url);
 const REGISTRY_MODULE_DIR = dirname(REGISTRY_MODULE_FILE);
@@ -59,16 +59,12 @@ export class WorkflowRegistry {
   readonly #modelAliases = new Map<string, { name: string; version: string; headline: string; resolve: WorkflowModelAlias["resolve"] }>();
   readonly #settingsValidators = new Set<{ headline: string; validate: NonNullable<WorkflowExtension["validateSettings"]> }>();
   readonly #provenance = new Map<Readonly<WorkflowExtension>, string>();
-  readonly #loadingStack: string[] = [];
   #frozen = false;
   #subagentStatusObserver: SubagentStatusObserver | undefined;
 
   get frozen(): boolean { return this.#frozen; }
   freeze(): void { this.#frozen = true; }
   setSubagentStatusObserver(observer: SubagentStatusObserver | undefined): void { this.#subagentStatusObserver = observer; }
-  /** Bracket one extension factory run with the loader-established identity its registrations are proven from. */
-  beginAttributedLoad(identity: string): void { this.#loadingStack.push(identity); }
-  endAttributedLoad(): void { this.#loadingStack.pop(); }
   observeSubagentStatus(status: Readonly<SubagentStatus>, request: Readonly<SubagentRunRequest>): void { this.#subagentStatusObserver?.(status, request); }
 
   register(extension: WorkflowExtension): void {
@@ -123,7 +119,7 @@ export class WorkflowRegistry {
     const stored = deepFreeze({ ...extension, functions, modelAliases, agentPreparationHooks, agentSetupHooks, agentAttemptActions });
     // Loader/registry-established provenance for trust decisions; the declared `source` above stays only as
     // catalog/export metadata (functionSources), never as proof of which extension registered this.
-    const provenSource = this.#loadingStack.length ? this.#loadingStack[this.#loadingStack.length - 1] : attributedRegistrationSource();
+    const provenSource = attributedRegistrationSource();
     if (provenSource !== undefined) this.#provenance.set(stored, provenSource);
     if (source !== undefined) for (const name of names) this.#functionSources.set(name, Object.freeze({ module: source, export: "default", dependencies: Object.freeze([...dependencies]) }));
     this.#extensions.add(stored);
@@ -261,7 +257,7 @@ export class WorkflowRegistry {
     return Object.freeze(resolved);
   }
 }
-export type WorkflowRegistryApi = Pick<WorkflowRegistry, "frozen" | "freeze" | "register" | "function" | "functions" | "functionSources" | "catalog" | "catalogIndex" | "catalogDetail" | "globals" | "invokeFunction" | "validateExtensionSettings" | "modelAliases" | "resolveModelAliases" | "agentPreparationHooks" | "agentSetupHooks" | "agentAttemptActions" | "setSubagentStatusObserver" | "observeSubagentStatus" | "registrations" | "beginAttributedLoad" | "endAttributedLoad">;
+export type WorkflowRegistryApi = Pick<WorkflowRegistry, "frozen" | "freeze" | "register" | "function" | "functions" | "functionSources" | "catalog" | "catalogIndex" | "catalogDetail" | "globals" | "invokeFunction" | "validateExtensionSettings" | "modelAliases" | "resolveModelAliases" | "agentPreparationHooks" | "agentSetupHooks" | "agentAttemptActions" | "setSubagentStatusObserver" | "observeSubagentStatus" | "registrations">;
 interface WorkflowRegistryHost { api: WorkflowRegistryApi; activeHosts: number }
 const WORKFLOW_REGISTRY_KEY = Symbol.for("pi-extensible-workflows.workflow-registry");
 const globalRegistry = globalThis as typeof globalThis & Record<symbol, WorkflowRegistryHost | undefined>;
@@ -287,8 +283,6 @@ function createWorkflowRegistryApi(registry: WorkflowRegistry): WorkflowRegistry
     agentSetupHooks: () => registry.agentSetupHooks(),
     agentAttemptActions: () => registry.agentAttemptActions(),
     registrations: () => registry.registrations(),
-    beginAttributedLoad: (identity) => { registry.beginAttributedLoad(identity); },
-    endAttributedLoad: () => { registry.endAttributedLoad(); },
   };
 }
 function workflowRegistryHost(): WorkflowRegistryHost {
@@ -316,14 +310,6 @@ export function retainWorkflowRegistry(): () => void {
   };
 }
 export function loadingRegistry(): WorkflowRegistryApi { return workflowRegistryHost().api; }
-/** Well-known hook a Pi-style loader can call around each factory (`begin(resolvedPath)` / `end()`); registrations made inside carry that loader-established identity as provenSource. */
-export interface ExtensionAttributionHook { begin(identity: string): void; end(): void }
-const ATTRIBUTION_HOOK_KEY = Symbol.for("pi-extensible-workflows.attribution");
-const attributionGlobal = globalThis as typeof globalThis & Record<symbol, ExtensionAttributionHook | undefined>;
-attributionGlobal[ATTRIBUTION_HOOK_KEY] ??= {
-  begin(identity: string): void { const api = loadingRegistry() as Partial<Pick<WorkflowRegistryApi, "beginAttributedLoad">>; if (typeof api.beginAttributedLoad === "function") api.beginAttributedLoad(identity); },
-  end(): void { const api = loadingRegistry() as Partial<Pick<WorkflowRegistryApi, "endAttributedLoad">>; if (typeof api.endAttributedLoad === "function") api.endAttributedLoad(); },
-};
 beginWorkflowExtensionLoading();
 export function registerWorkflowExtension(extension: WorkflowExtension): void {
   loadingRegistry().register(extension);
