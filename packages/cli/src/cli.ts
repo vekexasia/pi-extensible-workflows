@@ -350,8 +350,10 @@ async function createWorkflowRuntime(options: WorkflowIo, shutdownHandlers: Shut
   const bus = createEventBus();
   shutdownHandlers.push(() => { bus.clear(); });
   // Registrations that completed before Pi loads extensions (portable bundle payloads) are proven to have loaded.
+  // Provenance is the registry-established provenSource (loader context / registering code), never the
+  // caller-declared `source`, which a failing factory can set to another extension's path.
   const registrations = () => { const registry = loadingRegistry(); return typeof registry.registrations === "function" ? registry.registrations() : undefined; };
-  const preloaded = (registrations() ?? []).flatMap(({ source }) => source === undefined ? [] : [source]);
+  const preloaded = (registrations() ?? []).flatMap(({ provenSource }) => provenSource === undefined ? [] : [provenSource]);
   const services = await createAgentSessionServices({
     cwd, agentDir, settingsManager,
     resourceLoaderOptions: {
@@ -377,10 +379,12 @@ async function createWorkflowRuntime(options: WorkflowIo, shutdownHandlers: Shut
   const loadedPaths = [...preloaded, ...extensions.extensions.map(({ resolvedPath }) => resolvedPath)];
   if (loadErrors.length) {
     // A factory can register functions, hooks or aliases and then fail; Pi discards its lifecycle but not those
-    // registrations. Beside a failure, every registration must name a loaded extension as its source, or nothing runs.
+    // registrations. Beside a failure, every registration must carry loader-established provenance naming a
+    // loaded extension. The caller-declared `source` is never trusted here: a failing factory that copies a
+    // healthy extension's path into `source` must not pass (its registrations are proven from its own code).
     const proven = new Set(loadedPaths.map(extensionIdentity));
-    const unproven = (registrations() ?? [{ headline: "workflow registry without provenance" }]).filter(({ source }) => source === undefined || !proven.has(extensionIdentity(source)));
-    if (unproven.length) throw new Error([`Extensions failed to load, and these workflow registrations cannot be proven to come from a loaded extension: ${unproven.map(({ headline, source }) => `${headline} (${source ?? "no source"})`).join(", ")}`, ...loadErrors].join("\n"));
+    const unproven = (registrations() ?? [{ headline: "workflow registry without provenance" }]).filter(({ provenSource }) => provenSource === undefined || !proven.has(extensionIdentity(provenSource)));
+    if (unproven.length) throw new Error([`Extensions failed to load, and these workflow registrations cannot be proven to come from a loaded extension: ${unproven.map(({ headline, provenSource }) => `${headline} (${provenSource ?? "no proven source"})`).join(", ")}`, ...loadErrors].join("\n"));
   }
   return { session, catalog: workflowCatalog({ cwd, projectTrusted: settingsManager.isProjectTrusted(), globalSettingsPath: workflowSettingsPath(agentDir) }), services, workflowTool, shutdownHandlers, loadErrors, loadedPaths };
 }

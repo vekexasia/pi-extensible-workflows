@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import test, { type TestContext } from "node:test";
 import workflowExtension from "../src/index.js";
 import { loadingRegistry, registerWorkflowExtension } from "../src/registry.js";
@@ -198,11 +198,16 @@ void test("after an extension load failure, agent options without a schema prove
   const failed = await launch(t, `${MARKER} return await agent("x", { persona: "auditor" });`, { context });
   assertFailedBeforeEffects(failed, "INVALID_METADATA", /persona[\s\S]*broken\.mjs: E2E_BROKEN/);
   const declared: AgentPreparationHook = { optionsSchema: { type: "object", properties: { persona: { type: "string" } }, additionalProperties: true }, prepare() {} };
-  const owned = await launch(t, `${MARKER} return await agent("x", { persona: "auditor" });`, { context, schemaHooks: { declared }, schemaSource: pathToFileURL(loadedPath).href });
+  // Ownership is proven from loader-established attribution (the registering code in this file), never from
+  // the declared `source`: declaring the loaded extension's path does not prove ownership when the
+  // registration actually came from elsewhere...
+  const callerPath = fileURLToPath(import.meta.url);
+  const owned = await launch(t, `${MARKER} return await agent("x", { persona: "auditor" });`, { context: { ...context, loadedExtensionPaths: [callerPath] }, schemaHooks: { declared }, schemaSource: pathToFileURL("/extensions/broken.mjs").href });
   assert.equal(owned.error, undefined, String(owned.error));
   assert.equal(owned.marker, true);
-  // A factory that registered its hook and then failed leaves an orphaned registration: it proves nothing.
-  for (const schemaSource of [undefined, pathToFileURL("/extensions/broken.mjs").href]) {
+  // ...and a registration attributed to code outside the loaded set proves nothing, whatever it declares
+  // (including a spoofed declaration naming a loaded extension).
+  for (const schemaSource of [undefined, pathToFileURL(loadedPath).href, pathToFileURL("/extensions/broken.mjs").href]) {
     const orphan = await launch(t, `${MARKER} return await agent("x", { persona: "auditor" });`, { context, schemaHooks: { declared }, ...(schemaSource ? { schemaSource } : {}) });
     assertFailedBeforeEffects(orphan, "INVALID_METADATA", /persona has no owner proven to have loaded/);
   }
