@@ -8,7 +8,7 @@ import { createEventBus, ProjectTrustStore, SessionManager, SettingsManager, cre
 import { Value } from "typebox/value";
 import { doctor, doctorExitCode, formatDoctorReport, type DoctorOptions } from "./doctor.js";
 import { doctorCleanup, doctorCleanupExitCode, formatDoctorCleanupReport, type DoctorCleanupOptions } from "./doctor-cleanup.js";
-import workflowExtension, { errorText, extensionIdentity, formatWorkflowProgress, isNodeError, jsonValue, loadingRegistry, object, registeredWorkflowFunctionSources, sameFilesystemPath, truncateWorkflowProgress, workflowCatalog, workflowSettingsPath, type JsonSchema, type JsonValue, type WorkflowProgressStyles } from "pi-extensible-workflows";
+import workflowExtension, { errorText, extensionIdentity, formatWorkflowProgress, invalidInputMessage, isNodeError, jsonValue, loadingRegistry, object, registeredWorkflowFunctionSources, sameFilesystemPath, truncateWorkflowProgress, workflowCatalog, workflowSettingsPath, type JsonSchema, type JsonValue, type WorkflowProgressStyles } from "pi-extensible-workflows";
 import { portableEngineVersion, portablePiVersion, writePortableWorkflowBundle } from "./bundles.js";
 import { runSessionInspector, transcriptFileLines, type InspectMode } from "./session-inspector.js";
 import { isPersistedRun, listPersistedSessionIds, listRunIds, type PersistedRun } from "pi-extensible-workflows/persistence";
@@ -492,7 +492,7 @@ export class CliProgress {
 type CliWorkflowResult = { value: JsonValue; runId?: string };
 type CliWorkflowLaunch = { name: string; args: JsonValue; fn?: WorkflowCatalogFunction; scriptPath?: string };
 async function invokeWorkflow(launch: CliWorkflowLaunch, runtime: WorkflowRuntime, options: WorkflowIo, context: unknown): Promise<CliWorkflowResult> {
-  if (launch.fn && (!object(launch.args) || !Value.Check(launch.fn.input, launch.args))) throw new Error(`Invalid input for ${launch.fn.name}`);
+  if (launch.fn && (!object(launch.args) || !Value.Check(launch.fn.input, launch.args))) throw new Error(invalidInputMessage(launch.fn.input, launch.args, launch.fn.name));
   if (!launch.fn && launch.scriptPath === undefined) throw new Error("Workflow launch has no source");
   let announcedRunId: string | undefined;
   const announceRunId = (runId: string) => { if (announcedRunId === runId) return; announcedRunId = runId; options.stderr(`Run ID: ${runId}\n`); };

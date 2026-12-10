@@ -38,6 +38,32 @@ void test("rejects global collisions, invalid metadata, schemas, input, and outp
   await assert.rejects(registry.invokeFunction("run", { value: 1 }, context, "bad-input", journal), (error: unknown) => error instanceof WorkflowError && error.code === "RESULT_INVALID");
   await assert.rejects(registry.invokeFunction("run", { value: "x" }, context, "bad-output", journal), (error: unknown) => error instanceof WorkflowError && error.code === "RESULT_INVALID");
 });
+void test("input validation errors report path, expected and received types without payload values", async () => {
+  const registry = new WorkflowRegistry();
+  registry.register({ version: "1.0.0", headline: "Probe", functions: { probe: { description: "Probe", input: { type: "object", properties: { name: { type: "string" }, nested: { type: "object", properties: { count: { type: "number" } }, required: ["count"] }, token: { type: "number" }, alpha: { type: "number" }, beta: { type: "number" }, gamma: { type: "number" }, delta: { type: "number" }, epsilon: { type: "number" } } }, output: { type: "string" }, run: () => "ok" } } });
+  const journal = { get: () => undefined, put: () => {} };
+  const context: WorkflowFunctionContext = { tools: {}, settings: {}, run: Object.freeze({ cwd: "/repo", sessionId: "session", runId: "run", workflow: Object.freeze({ name: "test" }), args: null, signal: new AbortController().signal }), invoke: async () => null, agent: Object.assign(async () => null, { create: () => { throw new Error("unused"); } }), shell: async () => ({ exitCode: 0, stdout: "", stderr: "" }), prompt: (template: string) => template, parallel: async () => { throw new Error("unused"); }, pipeline: async () => { throw new Error("unused"); }, withWorktree: async () => { throw new Error("unused"); }, checkpoint: async () => true, phase: () => {}, log: () => {} };
+  const capture = async (input: unknown): Promise<string> => {
+    let message = "";
+    await assert.rejects(registry.invokeFunction("probe", input, context, "detail", journal), (error: unknown) => { assert.ok(error instanceof WorkflowError && error.code === "RESULT_INVALID"); message = error.message; return true; });
+    return message;
+  };
+  const stringInput = await capture("not-an-object-secret");
+  assert.match(stringInput, /^Invalid input for probe: \$: expected object, received string$/);
+  assert.doesNotMatch(stringInput, /not-an-object-secret/);
+  const nested = await capture({ name: "ok", nested: { count: "x" } });
+  assert.match(nested, /\/nested\/count: expected number, received string/);
+  assert.doesNotMatch(nested, /\/nested: expected/);
+  const secretMessage = await capture({ name: "ok", nested: { count: 5 }, token: "sk-live-SECRET-12345" });
+  assert.match(secretMessage, /\/token: expected number, received string/);
+  assert.doesNotMatch(secretMessage, /sk-live-SECRET-12345/);
+  const many = await capture({ alpha: "x", beta: "x", gamma: "x", delta: "x", epsilon: "x" });
+  assert.equal((many.match(/expected/g) ?? []).length, 3);
+  assert.doesNotMatch(many, /\/delta|\/epsilon/);
+  assert.match(many, /\+2 more/);
+  const nonJson = await capture({ name: "ok", nested: { count: 5 }, token: undefined });
+  assert.match(nonJson, /\$: expected a JSON value, received object/);
+});
 void test("presents every workflow error code as factual prose", () => {
   for (const code of ERROR_CODES) {
     const prose = formatWorkflowFailure(new WorkflowError(code, `${code}: model-or-role detail 123e4567-e89b-12d3-a456-426614174000\n    at internal-callsite-id`));
