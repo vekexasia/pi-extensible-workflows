@@ -1,3 +1,5 @@
+import { dirname, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Value } from "typebox/value";
 import type { AgentAttemptAction, JsonSchema, JsonValue, RegisteredAgentSetupHook, RegisteredAgentPreparationHook, WorkflowCatalog, WorkflowCatalogContext, WorkflowCatalogError, WorkflowCatalogFunction, WorkflowCatalogIndex, WorkflowCatalogModelAlias, WorkflowExtension, WorkflowExtensionSettings, WorkflowExtensionSettingsValidatorContext, WorkflowFunction, WorkflowFunctionContext, WorkflowFunctionSource, WorkflowJournal, WorkflowModelAlias, WorkflowModelAliasResolverContext } from "./types.js";
 import type { SubagentRunRequest, SubagentStatus } from "../subagents/src/contracts.js";
@@ -10,6 +12,38 @@ const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
 const SEMVER = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const PACKAGE_NAME = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
 export type SubagentStatusObserver = (status: Readonly<SubagentStatus>, request: Readonly<SubagentRunRequest>) => void;
+
+/**
+ * Provenance is established by the registry from the code that is actually registering, never from the
+ * caller-supplied `source` string (which any factory can set to another extension's path). An explicit
+ * attributed-load context (see the well-known global hook below, for loaders that bracket each factory)
+ * wins; otherwise attribution is read from the call stack: the frame Pi's loader invoked to run the
+ * factory, or failing that (async or import-time registration) the first non-registry caller frame.
+ */
+const REGISTRY_MODULE_FILE = fileURLToPath(import.meta.url);
+const REGISTRY_MODULE_DIR = dirname(REGISTRY_MODULE_FILE);
+function stackFrameFile(location: string): string | undefined {
+  const bare = location.replace(/:\d+:\d+$/, "");
+  if (!bare || bare.startsWith("<") || bare.startsWith("node:")) return undefined;
+  try { return bare.startsWith("file:") ? fileURLToPath(bare) : bare; } catch { return undefined; }
+}
+function isRegistryInternalFile(file: string): boolean {
+  return file === REGISTRY_MODULE_FILE || file.startsWith(`${REGISTRY_MODULE_DIR}${sep}`) || file.includes("/node_modules/jiti/") || file.includes("/@earendil-works/pi-coding-agent/");
+}
+function attributedRegistrationSource(): string | undefined {
+  const stack = new Error().stack;
+  if (stack === undefined) return undefined;
+  const frames: { name: string; file?: string | undefined }[] = [];
+  for (const line of stack.split("\n").slice(1)) {
+    const trimmed = line.trim().replace(/^at\s+/, "");
+    const match = trimmed.match(/^(?:async\s+)?(.*?)(?:\s+\((.*)\))?$/);
+    const location = match?.[2];
+    frames.push({ name: match?.[1] ?? "", file: location === undefined || trimmed.includes("eval at") ? undefined : stackFrameFile(location) });
+  }
+  const loaderIndex = frames.findIndex((frame) => frame.name === "initializeExtension" || frame.file?.includes("/extensions/loader.") === true);
+  if (loaderIndex > 0 && frames[loaderIndex - 1]?.file !== undefined) return frames[loaderIndex - 1]?.file;
+  return frames.find((frame) => frame.file !== undefined && !isRegistryInternalFile(frame.file))?.file;
+}
 
 function catalogSchema(schema: unknown, at: string): JsonSchema {
   validateSchema(schema, at);
@@ -24,12 +58,17 @@ export class WorkflowRegistry {
   readonly #agentAttemptActions = new Map<string, AgentAttemptAction>();
   readonly #modelAliases = new Map<string, { name: string; version: string; headline: string; resolve: WorkflowModelAlias["resolve"] }>();
   readonly #settingsValidators = new Set<{ headline: string; validate: NonNullable<WorkflowExtension["validateSettings"]> }>();
+  readonly #provenance = new Map<Readonly<WorkflowExtension>, string>();
+  readonly #loadingStack: string[] = [];
   #frozen = false;
   #subagentStatusObserver: SubagentStatusObserver | undefined;
 
   get frozen(): boolean { return this.#frozen; }
   freeze(): void { this.#frozen = true; }
   setSubagentStatusObserver(observer: SubagentStatusObserver | undefined): void { this.#subagentStatusObserver = observer; }
+  /** Bracket one extension factory run with the loader-established identity its registrations are proven from. */
+  beginAttributedLoad(identity: string): void { this.#loadingStack.push(identity); }
+  endAttributedLoad(): void { this.#loadingStack.pop(); }
   observeSubagentStatus(status: Readonly<SubagentStatus>, request: Readonly<SubagentRunRequest>): void { this.#subagentStatusObserver?.(status, request); }
 
   register(extension: WorkflowExtension): void {
@@ -82,19 +121,23 @@ export class WorkflowRegistry {
       if (this.#agentAttemptActions.has(name)) fail("DUPLICATE_NAME", `Agent attempt action already registered: ${name}`);
     }
     const stored = deepFreeze({ ...extension, functions, modelAliases, agentPreparationHooks, agentSetupHooks, agentAttemptActions });
+    // Loader/registry-established provenance for trust decisions; the declared `source` above stays only as
+    // catalog/export metadata (functionSources), never as proof of which extension registered this.
+    const provenSource = this.#loadingStack.length ? this.#loadingStack[this.#loadingStack.length - 1] : attributedRegistrationSource();
+    if (provenSource !== undefined) this.#provenance.set(stored, provenSource);
     if (source !== undefined) for (const name of names) this.#functionSources.set(name, Object.freeze({ module: source, export: "default", dependencies: Object.freeze([...dependencies]) }));
     this.#extensions.add(stored);
     for (const name of names) this.#globals.set(name, name);
     for (const [name, alias] of Object.entries(modelAliases)) this.#modelAliases.set(name, { name, version: extension.version, headline: extension.headline, resolve: alias.resolve });
-    for (const [name, hook] of Object.entries(agentPreparationHooks)) this.#preparationHooks.set(name, { name, priority: hook.priority ?? 10, prepare: hook.prepare, ...(hook.optionsSchema === undefined ? {} : { optionsSchema: structuredClone(hook.optionsSchema) }), ...(source === undefined ? {} : { source }) });
+    for (const [name, hook] of Object.entries(agentPreparationHooks)) this.#preparationHooks.set(name, { name, priority: hook.priority ?? 10, prepare: hook.prepare, ...(hook.optionsSchema === undefined ? {} : { optionsSchema: structuredClone(hook.optionsSchema) }), ...(provenSource === undefined ? {} : { source: provenSource }) });
     for (const [name, hook] of Object.entries(agentSetupHooks)) this.#hooks.set(name, { name, priority: hook.priority ?? 10, setup: hook.setup });
     for (const [name, action] of Object.entries(agentAttemptActions)) this.#agentAttemptActions.set(name, action);
     if (validateSettings !== undefined) this.#settingsValidators.add({ headline: extension.headline, validate: validateSettings });
   }
 
-  /** Every registration's headline and declared module provenance, for hosts that must prove which extension made it. */
-  registrations(): ReadonlyArray<Readonly<{ headline: string; source?: string }>> {
-    return [...this.#extensions].map(({ headline, source }) => Object.freeze({ headline, ...(source === undefined ? {} : { source }) }));
+  /** Every registration's headline, declared `source` (untrusted metadata) and loader-established `provenSource`, for hosts that must prove which extension made it. */
+  registrations(): ReadonlyArray<Readonly<{ headline: string; source?: string; provenSource?: string }>> {
+    return [...this.#extensions].map((extension) => { const provenSource = this.#provenance.get(extension); return Object.freeze({ headline: extension.headline, ...(extension.source === undefined ? {} : { source: extension.source }), ...(provenSource === undefined ? {} : { provenSource }) }); });
   }
 
   function(name: string): WorkflowFunction {
@@ -218,7 +261,7 @@ export class WorkflowRegistry {
     return Object.freeze(resolved);
   }
 }
-export type WorkflowRegistryApi = Pick<WorkflowRegistry, "frozen" | "freeze" | "register" | "function" | "functions" | "functionSources" | "catalog" | "catalogIndex" | "catalogDetail" | "globals" | "invokeFunction" | "validateExtensionSettings" | "modelAliases" | "resolveModelAliases" | "agentPreparationHooks" | "agentSetupHooks" | "agentAttemptActions" | "setSubagentStatusObserver" | "observeSubagentStatus" | "registrations">;
+export type WorkflowRegistryApi = Pick<WorkflowRegistry, "frozen" | "freeze" | "register" | "function" | "functions" | "functionSources" | "catalog" | "catalogIndex" | "catalogDetail" | "globals" | "invokeFunction" | "validateExtensionSettings" | "modelAliases" | "resolveModelAliases" | "agentPreparationHooks" | "agentSetupHooks" | "agentAttemptActions" | "setSubagentStatusObserver" | "observeSubagentStatus" | "registrations" | "beginAttributedLoad" | "endAttributedLoad">;
 interface WorkflowRegistryHost { api: WorkflowRegistryApi; activeHosts: number }
 const WORKFLOW_REGISTRY_KEY = Symbol.for("pi-extensible-workflows.workflow-registry");
 const globalRegistry = globalThis as typeof globalThis & Record<symbol, WorkflowRegistryHost | undefined>;
@@ -244,6 +287,8 @@ function createWorkflowRegistryApi(registry: WorkflowRegistry): WorkflowRegistry
     agentSetupHooks: () => registry.agentSetupHooks(),
     agentAttemptActions: () => registry.agentAttemptActions(),
     registrations: () => registry.registrations(),
+    beginAttributedLoad: (identity) => { registry.beginAttributedLoad(identity); },
+    endAttributedLoad: () => { registry.endAttributedLoad(); },
   };
 }
 function workflowRegistryHost(): WorkflowRegistryHost {
@@ -271,6 +316,14 @@ export function retainWorkflowRegistry(): () => void {
   };
 }
 export function loadingRegistry(): WorkflowRegistryApi { return workflowRegistryHost().api; }
+/** Well-known hook a Pi-style loader can call around each factory (`begin(resolvedPath)` / `end()`); registrations made inside carry that loader-established identity as provenSource. */
+export interface ExtensionAttributionHook { begin(identity: string): void; end(): void }
+const ATTRIBUTION_HOOK_KEY = Symbol.for("pi-extensible-workflows.attribution");
+const attributionGlobal = globalThis as typeof globalThis & Record<symbol, ExtensionAttributionHook | undefined>;
+attributionGlobal[ATTRIBUTION_HOOK_KEY] ??= {
+  begin(identity: string): void { const api = loadingRegistry() as Partial<Pick<WorkflowRegistryApi, "beginAttributedLoad">>; if (typeof api.beginAttributedLoad === "function") api.beginAttributedLoad(identity); },
+  end(): void { const api = loadingRegistry() as Partial<Pick<WorkflowRegistryApi, "endAttributedLoad">>; if (typeof api.endAttributedLoad === "function") api.endAttributedLoad(); },
+};
 beginWorkflowExtensionLoading();
 export function registerWorkflowExtension(extension: WorkflowExtension): void {
   loadingRegistry().register(extension);
