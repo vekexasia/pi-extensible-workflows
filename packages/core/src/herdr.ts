@@ -108,17 +108,19 @@ export async function openHerdrWorkspacePane(request: HerdrWorkspacePaneRequest,
   }
   try {
     if (!request.workspaceId) {
-      await runner(["tab", "rename", tabId!, request.workspaceLabel ?? ""]);
-      const tab = json(await runner(["tab", "create", "--workspace", workspaceId!, "--cwd", request.cwd, "--label", request.tabLabel, "--no-focus"]));
+      if (!tabId || !workspaceId) throw new Error("Herdr workspace pane is missing its created tab or workspace ID.");
+      await runner(["tab", "rename", tabId, request.workspaceLabel ?? ""]);
+      const tab = json(await runner(["tab", "create", "--workspace", workspaceId, "--cwd", request.cwd, "--label", request.tabLabel, "--no-focus"]));
       const newTabId = resourceId(tab, "tab", "tab_id");
       const newPaneId = resourceId(tab, "root_pane", "pane_id");
       tabId = newTabId;
       paneId = newPaneId;
     }
-    await runner(["pane", "run", paneId!, commandFor({ action: "live", cwd: request.cwd, command: request.command })]);
-    return { workspaceId: workspaceId!, tabId: tabId!, paneId: paneId! };
+    if (!workspaceId || !tabId || !paneId) throw new Error("Herdr workspace pane is missing its created resource IDs.");
+    await runner(["pane", "run", paneId, commandFor({ action: "live", cwd: request.cwd, command: request.command })]);
+    return { workspaceId, tabId, paneId };
   } catch (error) {
-    await runner(request.workspaceId ? ["tab", "close", tabId!] : ["workspace", "close", workspaceId!]).catch(() => undefined);
+    if (tabId) await runner(request.workspaceId ? ["tab", "close", tabId] : ["workspace", "close", workspaceId]).catch(() => undefined);
     throw error;
   }
 }
@@ -195,7 +197,7 @@ export async function waitForHerdrPane(paneId: string, runner: HerdrCommandRunne
         if (/pane[^.\n]*\bclosed\b|no such pane/i.test(detail)) return "closed";
         readFailures += 1;
         if (readFailures <= 3) { await delay(); continue; }
-        throw new Error(`Herdr pane process-info failed repeatedly in pane ${paneId} (stage: process-read): ${detail}`);
+        throw new Error(`Herdr pane process-info failed repeatedly in pane ${paneId} (stage: process-read): ${detail}`, { cause: error });
       }
       readFailures = 0;
       if (!piRunning) {
@@ -222,7 +224,7 @@ export async function waitForHerdrPane(paneId: string, runner: HerdrCommandRunne
           /* The process monitor remains authoritative when no agent report is available. */
         }
       }
-      if (!piRunning && !sawPi && Date.now() - startedAt >= startupTimeoutMs) throw new Error(`Herdr pane startup timed out after ${startupTimeoutMs}ms waiting for a Pi process in pane ${paneId} (stage: pi-start).`);
+      if (!piRunning && !sawPi && Date.now() - startedAt >= startupTimeoutMs) throw new Error(`Herdr pane startup timed out after ${String(startupTimeoutMs)}ms waiting for a Pi process in pane ${paneId} (stage: pi-start).`);
       await delay();
     }
   };
