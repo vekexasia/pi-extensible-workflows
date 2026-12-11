@@ -11,7 +11,7 @@ export interface HerdrWorkspacePane { workspaceId: string; tabId: string; paneId
 export type HerdrCommandRunner = (args: readonly string[], signal?: AbortSignal) => Promise<string>;
 
 export const herdrCommandRunner: HerdrCommandRunner = (args, signal) => new Promise<string>((resolve, reject) => {
-  const child = execFile("herdr", [...args], { encoding: "utf8", maxBuffer: 1024 * 1024 }, (error, stdout) => {
+  const child = execFile("herdr", [...args], { encoding: "utf8", maxBuffer: 1024 * 1024, timeout: 30_000 }, (error, stdout) => {
     signal?.removeEventListener("abort", kill);
     if (error) { reject(new Error(error.message)); return; }
     resolve(stdout);
@@ -126,7 +126,10 @@ export async function openHerdrWorkspacePane(request: HerdrWorkspacePaneRequest,
 }
 
 export async function openHerdrLivePane(request: HerdrPaneRequest | HerdrWorkspacePaneRequest, runner: HerdrCommandRunner = herdrCommandRunner): Promise<string | HerdrWorkspacePane> {
-  if ("workspaceLabel" in request || "workspaceId" in request) return openHerdrWorkspacePane(request, runner);
+  if ("tabLabel" in request) {
+    if (!request.workspaceId && !request.workspaceLabel) throw new Error("Herdr workspace pane requires a workspace ID or label.");
+    return openHerdrWorkspacePane(request, runner);
+  }
   return openHerdrPane({ ...request, action: "live" }, runner);
 }
 
@@ -159,7 +162,7 @@ function herdrAgentStatus(value: unknown): HerdrPaneStatus | undefined {
 }
 export async function waitForHerdrPane(paneId: string, runner: HerdrCommandRunner = herdrCommandRunner, options: { signal?: AbortSignal; settled?: Promise<void>; intervalMs?: number; startupTimeoutMs?: number; exitGraceMs?: number; originatingEntrypoint?: string; onStatus?: (state: HerdrAgentStatus) => void | Promise<void> } = {}): Promise<"closed" | "exited" | "idle" | "settled" | "aborted"> {
   const intervalMs = options.intervalMs ?? 250;
-  const startupTimeoutMs = options.startupTimeoutMs ?? 120000;
+  const startupTimeoutMs = options.startupTimeoutMs ?? 30000;
   const exitGraceMs = options.exitGraceMs ?? 5000;
   const startedAt = Date.now();
   const monitorController = new AbortController();
