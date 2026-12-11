@@ -8,13 +8,17 @@ export interface HerdrPaneStatus { state: HerdrAgentStatus }
 export interface HerdrPaneRequest { action: HerdrPaneAction; cwd: string; command: string; paneId?: string }
 export interface HerdrWorkspacePaneRequest { cwd: string; workspaceLabel?: string; workspaceId?: string; tabLabel: string; command: string }
 export interface HerdrWorkspacePane { workspaceId: string; tabId: string; paneId: string }
-export type HerdrCommandRunner = (args: readonly string[]) => Promise<string>;
+export type HerdrCommandRunner = (args: readonly string[], signal?: AbortSignal) => Promise<string>;
 
-export const herdrCommandRunner: HerdrCommandRunner = (args) => new Promise<string>((resolve, reject) => {
-  execFile("herdr", [...args], { encoding: "utf8", maxBuffer: 1024 * 1024 }, (error, stdout) => {
+export const herdrCommandRunner: HerdrCommandRunner = (args, signal) => new Promise<string>((resolve, reject) => {
+  const child = execFile("herdr", [...args], { encoding: "utf8", maxBuffer: 1024 * 1024 }, (error, stdout) => {
+    signal?.removeEventListener("abort", kill);
     if (error) { reject(new Error(error.message)); return; }
     resolve(stdout);
   });
+  const kill = (): void => { child.kill(); };
+  if (signal?.aborted) kill();
+  else signal?.addEventListener("abort", kill, { once: true });
 });
 
 export function herdrPaneId(env: NodeJS.ProcessEnv = process.env): string | undefined {
@@ -49,6 +53,9 @@ function splitPaneId(value: unknown): string {
 }
 
 function commandFor(request: HerdrPaneRequest): string {
+  // request.command is a shell command string built by the transport itself
+  // (sessionCommand: env + quoted executable/entrypoint + args); quoting it
+  // would break the launch. cwd and forwarded env values are quoted above.
   const environment = ["PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR"].flatMap((name) => process.env[name] === undefined ? [] : [`${name}=${shellQuote(process.env[name] ?? "")}`]);
   return `cd ${shellQuote(request.cwd)} && ${environment.length ? `${environment.join(" ")} ` : ""}${request.command}`;
 }
@@ -82,23 +89,36 @@ function resourceId(value: unknown, resource: string, field: string): string {
 
 export async function openHerdrWorkspacePane(request: HerdrWorkspacePaneRequest, runner: HerdrCommandRunner = herdrCommandRunner): Promise<HerdrWorkspacePane> {
   if (!request.cwd || !request.tabLabel || !request.command || !request.workspaceId && !request.workspaceLabel) throw new Error("Herdr workspace pane is missing required data.");
-  const created = json(await runner(request.workspaceId
-    ? ["tab", "create", "--workspace", request.workspaceId, "--cwd", request.cwd, "--label", request.tabLabel, "--no-focus"]
-    : ["workspace", "create", "--cwd", request.cwd, "--label", request.workspaceLabel ?? "", "--no-focus"]));
-  const workspaceId = request.workspaceId ?? resourceId(created, "workspace", "workspace_id");
-  let tabId = resourceId(created, "tab", "tab_id");
-  let paneId = resourceId(created, "root_pane", "pane_id");
+  let workspaceId: string | undefined;
+  let tabId: string | undefined;
+  let paneId: string | undefined;
+  try {
+    const created = json(await runner(request.workspaceId
+      ? ["tab", "create", "--workspace", request.workspaceId, "--cwd", request.cwd, "--label", request.tabLabel, "--no-focus"]
+      : ["workspace", "create", "--cwd", request.cwd, "--label", request.workspaceLabel ?? "", "--no-focus"]));
+    workspaceId = request.workspaceId ?? resourceId(created, "workspace", "workspace_id");
+    tabId = resourceId(created, "tab", "tab_id");
+    paneId = resourceId(created, "root_pane", "pane_id");
+  } catch (error) {
+    // Close only resources this call created and whose IDs were validated.
+    // Never close a pre-existing workspace passed in the request.
+    if (tabId) await runner(["tab", "close", tabId]).catch(() => undefined);
+    if (!request.workspaceId && workspaceId) await runner(["workspace", "close", workspaceId]).catch(() => undefined);
+    throw error;
+  }
   try {
     if (!request.workspaceId) {
-      await runner(["tab", "rename", tabId, request.workspaceLabel ?? ""]);
-      const tab = json(await runner(["tab", "create", "--workspace", workspaceId, "--cwd", request.cwd, "--label", request.tabLabel, "--no-focus"]));
-      tabId = resourceId(tab, "tab", "tab_id");
-      paneId = resourceId(tab, "root_pane", "pane_id");
+      await runner(["tab", "rename", tabId!, request.workspaceLabel ?? ""]);
+      const tab = json(await runner(["tab", "create", "--workspace", workspaceId!, "--cwd", request.cwd, "--label", request.tabLabel, "--no-focus"]));
+      const newTabId = resourceId(tab, "tab", "tab_id");
+      const newPaneId = resourceId(tab, "root_pane", "pane_id");
+      tabId = newTabId;
+      paneId = newPaneId;
     }
-    await runner(["pane", "run", paneId, commandFor({ action: "live", cwd: request.cwd, command: request.command })]);
-    return { workspaceId, tabId, paneId };
+    await runner(["pane", "run", paneId!, commandFor({ action: "live", cwd: request.cwd, command: request.command })]);
+    return { workspaceId: workspaceId!, tabId: tabId!, paneId: paneId! };
   } catch (error) {
-    await runner(request.workspaceId ? ["tab", "close", tabId] : ["workspace", "close", workspaceId]).catch(() => undefined);
+    await runner(request.workspaceId ? ["tab", "close", tabId!] : ["workspace", "close", workspaceId!]).catch(() => undefined);
     throw error;
   }
 }
@@ -137,7 +157,7 @@ function herdrAgentStatus(value: unknown): HerdrPaneStatus | undefined {
 }
 export async function waitForHerdrPane(paneId: string, runner: HerdrCommandRunner = herdrCommandRunner, options: { signal?: AbortSignal; settled?: Promise<void>; intervalMs?: number; startupTimeoutMs?: number; exitGraceMs?: number; originatingEntrypoint?: string; onStatus?: (state: HerdrAgentStatus) => void | Promise<void> } = {}): Promise<"closed" | "exited" | "idle" | "settled" | "aborted"> {
   const intervalMs = options.intervalMs ?? 250;
-  const startupTimeoutMs = options.startupTimeoutMs ?? 10000;
+  const startupTimeoutMs = options.startupTimeoutMs ?? 120000;
   const exitGraceMs = options.exitGraceMs ?? 5000;
   const startedAt = Date.now();
   const monitorController = new AbortController();
@@ -156,18 +176,28 @@ export async function waitForHerdrPane(paneId: string, runner: HerdrCommandRunne
   const poll = async (): Promise<"closed" | "exited" | "idle" | "aborted"> => {
     let sawPi = false;
     let sawWorking = false;
+    let readFailures = 0;
     let missingSince: number | undefined;
     for (;;) {
       if (isAborted()) return "aborted";
       let piRunning: boolean;
       try {
-        const output = await runner(["pane", "process-info", "--pane", paneId]);
+        // The production runner kills its subprocess on abort. A custom runner
+        // that ignores the signal can outlive the wait; the losing poll is
+        // observed after handback so it cannot become an unhandled rejection.
+        const output = await runner(["pane", "process-info", "--pane", paneId], monitorController.signal);
         if (isAborted()) return "aborted";
         piRunning = hasPiProcess(json(output), options.originatingEntrypoint);
-      } catch {
+      } catch (error) {
         if (isAborted()) return "aborted";
-        return "closed";
+        const detail = error instanceof Error ? error.message : String(error);
+        // Only pane-specific closures are terminal; socket/connection errors are read failures.
+        if (/pane[^.\n]*\bclosed\b|no such pane/i.test(detail)) return "closed";
+        readFailures += 1;
+        if (readFailures <= 3) { await delay(); continue; }
+        throw new Error(`Herdr pane process-info failed repeatedly in pane ${paneId} (stage: process-read): ${detail}`);
       }
+      readFailures = 0;
       if (!piRunning) {
         if (sawPi) {
           missingSince ??= Date.now();
@@ -177,7 +207,7 @@ export async function waitForHerdrPane(paneId: string, runner: HerdrCommandRunne
         missingSince = undefined;
         if (!sawPi) { sawPi = true; }
         try {
-          const output = await runner(["agent", "get", paneId]);
+          const output = await runner(["agent", "get", paneId], monitorController.signal);
           if (isAborted()) return "aborted";
           const status = herdrAgentStatus(json(output));
           if (status) {
@@ -192,14 +222,19 @@ export async function waitForHerdrPane(paneId: string, runner: HerdrCommandRunne
           /* The process monitor remains authoritative when no agent report is available. */
         }
       }
-      if (!piRunning && !sawPi && Date.now() - startedAt >= startupTimeoutMs) throw new Error("Herdr pane did not start Pi.");
+      if (!piRunning && !sawPi && Date.now() - startedAt >= startupTimeoutMs) throw new Error(`Herdr pane startup timed out after ${startupTimeoutMs}ms waiting for a Pi process in pane ${paneId} (stage: pi-start).`);
       await delay();
     }
   };
   const polling = poll();
   try {
     const result = await Promise.race(options.settled ? [polling, aborted, options.settled.then(() => "settled" as const)] : [polling, aborted]);
-    if (result === "settled" || result === "aborted") monitorController.abort();
+    if (result === "settled" || result === "aborted") {
+      monitorController.abort();
+      // Observe the losing poll so a concurrent failure cannot become an unhandled rejection.
+      // Not awaited: a runner that ignores the abort signal must not block handback.
+      void polling.catch(() => undefined);
+    }
     return result;
   } finally {
     monitorController.abort();
@@ -226,9 +261,11 @@ export function createHerdrAgentReporter(paneId: string, agent: string, runner: 
   };
   return {
     async reportSession(session, sessionStartSource) {
+      if (released) return;
       await enqueue(() => retry(() => runner(["pane", "report-agent-session", paneId, "--source", source, "--agent", agent, "--seq", String(next()), ...(sessionStartSource ? ["--session-start-source", sessionStartSource] : []), ...sessionArgs(session)])));
     },
     async reportState(state, message, session) {
+      if (released) return;
       await enqueue(() => retry(() => runner(["pane", "report-agent", paneId, "--source", source, "--agent", agent, "--state", state, "--seq", String(next()), ...(message ? ["--message", message] : []), ...sessionArgs(session)])));
     },
     async release() {
