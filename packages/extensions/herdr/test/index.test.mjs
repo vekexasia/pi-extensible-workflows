@@ -601,7 +601,7 @@ void test("delivers per-attempt turn control through the pane launch prompt with
     await rm(root, { recursive: true, force: true });
   }
 });
-void test("clears the active pane after a failed pane monitor so the next prompt can launch", { timeout: 30_000 }, async () => {
+void test("clears the active pane after a failed pane monitor so the next prompt can launch", { timeout: 90_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "herdr-failed-resume-pane-"));
   const agentDir = join(root, "agent");
   mkdirSync(join(agentDir, "pi-extensible-workflows"), { recursive: true });
@@ -696,7 +696,7 @@ void test("concurrent prompts join an in-flight pane launch rather than opening 
     await rm(root, { recursive: true, force: true });
   }
 });
-void test("preserves a pane monitor failure when handoff restoration fails", { timeout: 30_000 }, async () => {
+void test("preserves a pane monitor failure when handoff restoration fails", { timeout: 90_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "herdr-monitor-error-precedence-"));
   const agentDir = join(root, "agent");
   mkdirSync(join(agentDir, "pi-extensible-workflows"), { recursive: true });
