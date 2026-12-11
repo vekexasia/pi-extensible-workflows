@@ -601,7 +601,7 @@ void test("delivers per-attempt turn control through the pane launch prompt with
     await rm(root, { recursive: true, force: true });
   }
 });
-void test("clears the active pane after a failed pane monitor so the next prompt can launch", { timeout: 30_000 }, async () => {
+void test("clears the active pane after a failed pane monitor so the next prompt can launch", { timeout: 90_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "herdr-failed-resume-pane-"));
   const agentDir = join(root, "agent");
   mkdirSync(join(agentDir, "pi-extensible-workflows"), { recursive: true });
@@ -632,7 +632,7 @@ void test("clears the active pane after a failed pane monitor so the next prompt
     const prepared = { cwd: root, agentDir, model: { provider: "fixture", model: "fixture-model" }, tools: [], initialPrompt: "initial", sessionLabel: "flow:review", piRuntime };
     session = await agent.transport.createSession(prepared, { ...context, attempt: 1 });
     // First prompt: pane monitoring fails; active must still be cleared
-    await assert.rejects(session.prompt("first"), (error) => error instanceof Error && error.message === "Herdr pane did not start Pi.");
+    await assert.rejects(session.prompt("first"), (error) => error instanceof Error && error.message.includes("stage: pi-start"));
     assert.equal(paneRuns, 1, "initial pane only");
     // Second prompt: must launch a new pane (pane-2) since active was cleared despite failed resume
     await session.prompt("second");
@@ -696,7 +696,7 @@ void test("concurrent prompts join an in-flight pane launch rather than opening 
     await rm(root, { recursive: true, force: true });
   }
 });
-void test("preserves a pane monitor failure when handoff restoration fails", { timeout: 30_000 }, async () => {
+void test("preserves a pane monitor failure when handoff restoration fails", { timeout: 90_000 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "herdr-monitor-error-precedence-"));
   const agentDir = join(root, "agent");
   mkdirSync(join(agentDir, "pi-extensible-workflows"), { recursive: true });
@@ -722,7 +722,7 @@ void test("preserves a pane monitor failure when handoff restoration fails", { t
     session = await agent.transport.createSession({ cwd: root, agentDir, model: { provider: "openai-codex", model: "gpt-5.6-sol" }, tools: [], initialPrompt: "initial", sessionLabel: "flow:review", piRuntime }, { ...context, attempt: 1 });
     const locator = session.reference.locator;
     sessionFile = locator && typeof locator === "object" && typeof locator.sessionFile === "string" ? locator.sessionFile : undefined;
-    await assert.rejects(session.prompt("first"), (error) => error instanceof Error && error.message === "Herdr pane did not start Pi.");
+    await assert.rejects(session.prompt("first"), (error) => error instanceof Error && error.message.includes("stage: pi-start"));
   } finally {
     if (sessionFile) rmSync(sessionFile, { recursive: true, force: true });
     await Promise.allSettled([session?.dispose()]);

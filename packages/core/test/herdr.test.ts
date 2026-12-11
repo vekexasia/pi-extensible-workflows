@@ -154,7 +154,23 @@ void test("accepts Herdr-normalized Pi processes after exact startup", async () 
 });
 
 void test("reports a pane startup failure instead of waiting forever", async () => {
-  await assert.rejects(waitForHerdrPane("pane", async () => JSON.stringify({ result: { process_info: { foreground_processes: [] } } }), { intervalMs: 0, startupTimeoutMs: 0 }), /did not start Pi/);
+  await assert.rejects(waitForHerdrPane("pane", async () => JSON.stringify({ result: { process_info: { foreground_processes: [] } } }), { intervalMs: 0, startupTimeoutMs: 0 }), /stage: pi-start/);
+});
+
+void test("tolerates slow Pi startup within the default budget", async () => {
+  let processReports = 0;
+  const runner = async (args: readonly string[]): Promise<string> => {
+    if (args[1] !== "process-info") return JSON.stringify({ result: { agent: { agent_status: "working" } } });
+    processReports += 1;
+    if (processReports < 3) return JSON.stringify({ result: { process_info: { foreground_processes: [] } } });
+    return JSON.stringify({ result: { process_info: { foreground_processes: [{ name: "pi", argv: ["pi"] }] } } });
+  };
+  const controller = new AbortController();
+  const monitor = waitForHerdrPane("pane", runner, { intervalMs: 0, signal: controller.signal });
+  await new Promise<void>((resolve) => setTimeout(resolve, 50));
+  assert.ok(processReports >= 3, "monitor kept polling past the old 10s-equivalent startup window");
+  controller.abort();
+  assert.equal(await monitor, "aborted");
 });
 
 void test("does not treat startup idle as a finished turn", async () => {
