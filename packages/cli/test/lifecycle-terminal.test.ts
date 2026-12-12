@@ -41,14 +41,15 @@ for (const action of ["pause", "cancel-pause", "double-ctrl-c", "stop", "bundle-
     `);
     let stderr = "";
     let stdout = "";
+    let terminalOutput = "";
     const controller = new AbortController();
     t.after(() => { controller.abort(); });
     await withHome(paths.root, async () => {
       const completion = runCli(["run", "--script", "workflow.js", "--approve"], {
         cwd: paths.cwd, agentDir: paths.agentDir, isTTY: true, stdin: stdin as unknown as ReadStream,
-        signal: controller.signal, bundleRecoveryUnsupported: action === "bundle-ctrl-c", stderr: (text) => { stderr += text; },
-      }, (text) => { stdout += text; });
-      const screen = () => emulateTerminal(stderr, rows).screen.join("\n");
+        signal: controller.signal, bundleRecoveryUnsupported: action === "bundle-ctrl-c", stderr: (text) => { stderr += text; terminalOutput += text; },
+      }, (text) => { stdout += text; terminalOutput += text; });
+      const screen = () => emulateTerminal(terminalOutput, rows).screen.join("\n");
       try {
         await waitFor(() => existsSync(join(paths.cwd, "entered")), "the foreground shell");
         if (action === "bundle-ctrl-c") {
@@ -92,8 +93,10 @@ for (const action of ["pause", "cancel-pause", "double-ctrl-c", "stop", "bundle-
             writeFileSync(join(paths.cwd, "release"), "");
           }
           assert.equal(await completion, action === "cancel-pause" ? 0 : 2, stderr);
-          if (action === "cancel-pause") assert.equal(stdout, '"finished"\n');
-          else {
+          if (action === "cancel-pause") {
+            assert.equal(stdout, '"finished"\n');
+            assert.match(screen(), /^"finished"$/m, "the result remains visible when stdout and stderr share a terminal");
+          } else {
             const id = printedRunId(stderr);
             assert.ok(stderr.includes(`piewf resume ${id}`), stderr);
             const inspected = await startCli(paths, ["inspect", "--summary"]).done;

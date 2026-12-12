@@ -637,14 +637,14 @@ async function foreground(runtime: WorkflowRuntime, options: WorkflowIo, execute
   options.setInterrupt?.(onSignal);
   options.signal?.addEventListener("abort", onAbort, { once: true });
   if (options.signal?.aborted) onAbort();
+  let output: string | undefined;
   let failure: unknown;
   try {
     if (keyboard) { emitKeypressEvents(stdin); stdin.setRawMode(true); stdin.on("keypress", onKey); stdin.resume(); }
     const result = await execute(preflight.signal, update);
     if (object(result) && typeof result.runId === "string") announce(result.runId);
     if (!object(result) || !jsonValue(result.value)) throw new Error("Workflow returned no result");
-    options.write(`${JSON.stringify(result.value)}\n`);
-    return 0;
+    output = `${JSON.stringify(result.value)}\n`;
   } catch (error) { failure = error; }
   finally {
     await pending;
@@ -652,6 +652,8 @@ async function foreground(runtime: WorkflowRuntime, options: WorkflowIo, execute
     options.signal?.removeEventListener("abort", onAbort);
     restoreTerminal();
   }
+  // Progress cleanup can erase stdout when both streams share a terminal.
+  if (output !== undefined) { options.write(output); return 0; }
   // Progress may be coalesced or fail before it shows the last state. Read the persisted outcome while we still own the lease.
   const sessionId = runtime.session.sessionManager.getSessionId();
   const final = id ? await new RunStore(options.cwd ?? process.cwd(), sessionId, id).loadStatus().catch(() => run) : undefined;
