@@ -17,7 +17,7 @@ import { isPersistedRun, listPersistedSessionIds, listRunIds, RunStore, type Per
 import { shareTrajectoryRun } from "pi-extensible-workflows/trajectory";
 import type { WorkflowCatalogFunction } from "pi-extensible-workflows";
 
-export interface CliOptions extends DoctorOptions { inspect?: (sessionId?: string, mode?: InspectMode, failedOnly?: boolean) => Promise<void>; transcript?: (sessionFile: string) => Promise<void>; stderr?: (text: string) => void; signal?: AbortSignal; trustOverride?: boolean; isTTY?: boolean; stdin?: ReadStream; skillPaths?: readonly string[] }
+export interface CliOptions extends DoctorOptions { inspect?: (sessionId?: string, mode?: InspectMode, failedOnly?: boolean) => Promise<void>; transcript?: (sessionFile: string) => Promise<void>; stderr?: (text: string) => void; signal?: AbortSignal; trustOverride?: boolean; isTTY?: boolean; stdin?: ReadStream; skillPaths?: readonly string[]; bundleRecoveryUnsupported?: boolean }
 
 type CliScalar = "string" | "integer" | "number" | "boolean";
 type CliField = { name: string; option: string; schema: Record<string, unknown>; type: CliScalar | "array"; itemType?: CliScalar; required: boolean };
@@ -324,7 +324,7 @@ function stripTrustOptions(rawArgs: readonly string[]): { args: string[]; trustO
   }
   return { args, ...(trustOverride !== undefined ? { trustOverride } : {}) };
 }
-type WorkflowIo = { write: (text: string) => void; stderr: (text: string) => void; cwd?: string; agentDir?: string; trustOverride?: boolean; isTTY?: boolean; signal?: AbortSignal; skillPaths?: readonly string[]; adoption?: { sessionId: string; validate: () => Promise<void> }; stdin?: ReadStream; setInterrupt?: (interrupt: (() => void) | undefined) => void };
+type WorkflowIo = { write: (text: string) => void; stderr: (text: string) => void; cwd?: string; agentDir?: string; trustOverride?: boolean; isTTY?: boolean; signal?: AbortSignal; skillPaths?: readonly string[]; adoption?: { sessionId: string; validate: () => Promise<void> }; stdin?: ReadStream; bundleRecoveryUnsupported?: boolean; setInterrupt?: (interrupt: (() => void) | undefined) => void };
 
 type HeadlessWorkflowResult = { content: Array<{ type: string; text: string }>; details?: unknown };
 type HeadlessWorkflowTool = { name: "workflow" | "workflow_retry"; execute: (toolCallId: string, params: Record<string, JsonValue>, signal: AbortSignal | undefined, onUpdate: ((update: unknown) => void) | undefined, context: unknown) => Promise<HeadlessWorkflowResult> };
@@ -624,6 +624,11 @@ async function foreground(runtime: WorkflowRuntime, options: WorkflowIo, execute
   // Progress may be coalesced or fail before it shows the last state. Read the persisted outcome while we still own the lease.
   const sessionId = runtime.session.sessionManager.getSessionId();
   const final = id ? await new RunStore(options.cwd ?? process.cwd(), sessionId, id).loadStatus().catch(() => run) : undefined;
+  if (options.bundleRecoveryUnsupported && final && ["interrupted", "budget_exhausted", "failed"].includes(final.state)) {
+    options.stderr("Bundle run recovery is not supported by the portable launcher.\n");
+    if (final.state !== "failed") return 2;
+    throw failure;
+  }
   if (final?.state === "interrupted") {
     options.stderr(`Run ${final.id} ${final.interruptionReason === "pause" ? "paused" : "interrupted"}.\nResume: piewf resume ${final.id}\n`);
     return 2;
@@ -907,11 +912,16 @@ export async function runCli(args: readonly string[], options: CliOptions = {}, 
   if (args[0] === "bundle" || args[0] === "run" || args[0] === "export" || args[0] === "retry" || args[0] === "resume") {
     let interrupt: (() => void) | undefined;
     const earlySignal = new AbortController();
-    const onSignal = () => { if (interrupt) interrupt(); else earlySignal.abort(); };
+    let signalled = false;
+    const onSignal = () => {
+      if (signalled) { process.off("SIGINT", onSignal); process.kill(process.pid, "SIGINT"); return; }
+      signalled = true;
+      if (interrupt) interrupt(); else earlySignal.abort();
+    };
     const foregroundCommand = args[0] === "run" || args[0] === "resume" || args[0] === "retry";
     if (foregroundCommand) process.on("SIGINT", onSignal);
     try {
-      const workflowOptions: WorkflowIo = { write, stderr, ...(options.cwd !== undefined ? { cwd: options.cwd } : {}), ...(options.agentDir !== undefined ? { agentDir: options.agentDir } : {}), signal: options.signal ? AbortSignal.any([options.signal, earlySignal.signal]) : earlySignal.signal, setInterrupt: (handler) => { interrupt = handler; }, ...(options.stdin ? { stdin: options.stdin } : {}), ...(options.trustOverride !== undefined ? { trustOverride: options.trustOverride } : {}), ...(options.isTTY !== undefined ? { isTTY: options.isTTY } : {}), ...(options.skillPaths?.length ? { skillPaths: [...options.skillPaths] } : {}) };
+      const workflowOptions: WorkflowIo = { write, stderr, ...(options.bundleRecoveryUnsupported ? { bundleRecoveryUnsupported: true } : {}), ...(options.cwd !== undefined ? { cwd: options.cwd } : {}), ...(options.agentDir !== undefined ? { agentDir: options.agentDir } : {}), signal: options.signal ? AbortSignal.any([options.signal, earlySignal.signal]) : earlySignal.signal, setInterrupt: (handler) => { interrupt = handler; }, ...(options.stdin ? { stdin: options.stdin } : {}), ...(options.trustOverride !== undefined ? { trustOverride: options.trustOverride } : {}), ...(options.isTTY !== undefined ? { isTTY: options.isTTY } : {}), ...(options.skillPaths?.length ? { skillPaths: [...options.skillPaths] } : {}) };
       if (args[0] === "retry" || args[0] === "resume") return await recoverWorkflowCli(args[0], args.slice(1), workflowOptions);
       if (args[0] === "bundle") return await bundleWorkflowCli(args.slice(1), workflowOptions);
       return args[0] === "run" ? await runWorkflowCli(args.slice(1), workflowOptions) : await exportWorkflowCli(args.slice(1), workflowOptions);

@@ -271,3 +271,22 @@ for (const action of ["pause", "cancel-pause", "double-ctrl-c", "stop"] as const
     });
   });
 }
+
+void test("a further SIGINT terminates a stuck registered operation", async (t) => {
+  const paths = fixture();
+  t.after(() => { rmSync(paths.root, { recursive: true, force: true }); });
+  const definition = `stuck: { description: "Ignore cancellation", input: { type: "object" }, output: { type: "boolean" }, run: async (_input, context) => { const fs = await import("node:fs/promises"); await fs.writeFile(context.run.cwd + "/entered", ""); await new Promise(resolve => setTimeout(resolve, 30000)); return true; } }`;
+  writeFileSync(join(paths.cwd, "workflow.js"), "return await stuck({});");
+  const script = writeIsolatedCli(paths, definition, ["run", "--script", "workflow.js", "--approve"]);
+  const first = startCli(paths, [], script);
+  t.after(() => { first.child.kill("SIGKILL"); });
+  await waitFor(() => existsSync(join(paths.cwd, "entered")), "registered operation");
+  const id = printedRunId(first.stderr());
+  first.child.kill("SIGINT");
+  await delay(500);
+  first.child.kill("SIGINT");
+  const result = await first.done;
+  assert.equal(result.signal, "SIGINT", result.stderr);
+  const inspected = await startCli(paths, ["inspect", "--summary"]).done;
+  assert.match(inspected.stdout, new RegExp(`${id} workflow interrupted`));
+});

@@ -23,10 +23,14 @@ piewf inspect [session-id] [--json|--summary] [--failed]
 piewf transcript <session-file>
 piewf run <workflow-name> [workflow arguments]
 piewf run --script <workflow.js> [--name <workflow-name>] [--input <json>]
+piewf resume <run-id> [--budget <json>] [--approve-budget]
+piewf retry <run-id>
 piewf export <workflow-name> [--name <command>] [--output <path>] [--force]
 piewf bundle <workflow-name> [--name <command>] [--output <directory>] [--force]
 piewf share <run-id>
 ```
+
+Run, resume and retry exit with 0 on success, 2 on interruption or budget exhaustion, and 1 on failure or refusal. Portable bundle launchers do not support recovery of their runs. A further SIGINT forces termination if an operation does not stop.
 
 Use `piewf --help` for structured command help. Every command also supports `--help` and `-h`.
 
