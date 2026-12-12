@@ -4,7 +4,7 @@
 ### New capabilities
 
 - `piewf resume` continues interrupted or budget-exhausted runs, and `piewf retry` creates a child of a failed run. Foreground runs offer cooperative pause and confirmed stop, recovery hints and distinct interruption exit codes (#356). Portable bundle launchers offer Stop but not Pause or run recovery; Ctrl-C interrupts on the first press.
-- Session leases now permit takeover from a dead owner while refusing live owners. Inspection shows the reason for deliberate pauses, and removing a budget limit persists across recovery. Workflow workers ignore SIGINT so the owning CLI can manage interruption; one more Ctrl-C or SIGINT after interruption forces termination if shutdown is stuck.
+- Session leases now permit takeover from a dead owner while refusing live owners. Inspection shows the reason for deliberate pauses, and removing a budget limit persists across recovery. Workflow workers ignore SIGINT so the owning CLI can manage interruption; one more Ctrl-C or SIGINT after requesting interruption forces termination even if saving the interrupted state fails or stalls.
 
 ## [6.4.0] - 2026-11-16
 

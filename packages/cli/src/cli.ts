@@ -180,7 +180,7 @@ function launcherHelpLines(): string[] {
   ];
 }
 const bundleRecoveryMessage = "Bundle run recovery is not supported by the portable launcher.";
-const forceExitHelp = "If shutdown is stuck after interruption, another Ctrl-C or SIGINT forces exit.";
+const forceExitHelp = "Once interruption is requested, another Ctrl-C or SIGINT forces exit without waiting for the run state to be saved.";
 const foregroundHelp = [
   "Foreground keys: ←/→ and Enter, P Pause/Cancel pause, S Stop (asks for confirmation).",
   "Ctrl-C requests a pause, then interrupts on a second press. Without a TTY, the first SIGINT interrupts.",
@@ -555,11 +555,11 @@ async function foreground(runtime: WorkflowRuntime, options: WorkflowIo, execute
   let confirmStop = false;
   let ctrlC = false;
   let interruptRequested = false;
-  let forceRequested = false;
   let pending = Promise.resolve();
+  const forceExitPrompt = keyboard ? "Ctrl-C again to force exit" : "Send SIGINT again to force exit";
   const announce = (next: string) => { if (id !== next) { id = next; options.stderr(`Run ID: ${next}\n`); } };
   const actions = (current: PersistedRun) => {
-    if (interruptRequested && current.state === "interrupted") return "Ctrl-C again to force exit";
+    if (interruptRequested) return forceExitPrompt;
     if (!["running", "pausing", "paused", "awaiting_input"].includes(current.state)) return "";
     const pausing = current.state === "pausing";
     const labels = confirmStop ? ["Cancel", "Confirm Stop"] : [pausing ? "Cancel pause (P)" : "Pause (P)", "Stop (S)"];
@@ -577,8 +577,6 @@ async function foreground(runtime: WorkflowRuntime, options: WorkflowIo, execute
     if (object(value) && object(value.details) && isPersistedRun(value.details.run)) {
       run = value.details.run;
       progress.update(run);
-      // The host publishes the interrupted state only after saving it.
-      if (forceRequested && run.state === "interrupted") forceExit(run.id);
     }
   };
   const control = (action: ForegroundAction) => {
@@ -587,13 +585,13 @@ async function foreground(runtime: WorkflowRuntime, options: WorkflowIo, execute
     pending = pending.then(() => host.controlForeground(runId, action)).catch((error: unknown) => {
       progress.finish();
       options.stderr(`Error: ${errorText(error)}\n`);
+      if (action === "interrupt") options.stderr(`${forceExitPrompt}.\n`);
     });
   };
   const onSignal = () => {
-    if (interruptRequested) {
-      forceRequested = true;
-      if (run?.state === "interrupted") forceExit(run.id);
-    } else if (preflight.signal.aborted) { restoreTerminal(); options.forceInterrupt?.(); }
+    // Force exit even when the host never saves or publishes the interrupted state.
+    if (interruptRequested && run) forceExit(run.id);
+    else if (preflight.signal.aborted) { restoreTerminal(); options.forceInterrupt?.(); }
     else if (keyboard && canPause && !ctrlC && run?.state === "running") {
       ctrlC = true;
       confirmStop = false;
@@ -610,7 +608,7 @@ async function foreground(runtime: WorkflowRuntime, options: WorkflowIo, execute
   };
   const onKey = (_text: string, key: Key) => {
     if (key.ctrl && key.name === "c") { onSignal(); return; }
-    if (!run) return;
+    if (!run || interruptRequested) return;
     if ((canPause || confirmStop) && (key.name === "left" || key.name === "right" || key.name === "up" || key.name === "down" || key.name === "tab")) focus = 1 - focus;
     if (!confirmStop && (key.name === "s" || (key.name === "return" && (!canPause || focus === 1)))) { confirmStop = true; focus = 0; }
     else if (confirmStop && (key.name === "escape" || key.name === "return")) {
@@ -631,9 +629,10 @@ async function foreground(runtime: WorkflowRuntime, options: WorkflowIo, execute
     progress.finish();
   };
   function forceExit(runId: string): void {
-    restoreTerminal();
-    options.stderr(options.bundleRecoveryUnsupported ? `${bundleRecoveryMessage}\n` : `Resume: piewf resume ${runId}\n`);
-    options.forceInterrupt?.();
+    try {
+      restoreTerminal();
+      options.stderr(options.bundleRecoveryUnsupported ? `${bundleRecoveryMessage}\n` : `Resume: piewf resume ${runId}\n`);
+    } finally { options.forceInterrupt?.(); }
   }
   options.setInterrupt?.(onSignal);
   options.signal?.addEventListener("abort", onAbort, { once: true });
