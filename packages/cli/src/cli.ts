@@ -72,9 +72,10 @@ function fieldDescription(field: CliField): string {
   return [description, required, defaultValue, enumValue].filter(Boolean).join("; ");
 }
 
-export function formatWorkflowCliHelp(fn: WorkflowCatalogFunction, command = "piewf"): string {
+export function formatWorkflowCliHelp(fn: WorkflowCatalogFunction, command = "piewf", bundle = false): string {
   const plan = schemaPlan(fn.input);
-  const lines = [`Usage: ${command} run ${fn.name}${plan.positional ? ` <${plan.positional.name}>` : ""} [options]`, "", fn.description];
+  const invocation = bundle ? "<bundle-command>" : `${command} run ${fn.name}`;
+  const lines = [`Usage: ${invocation}${plan.positional ? ` <${plan.positional.name}>` : ""} [options]`, "", fn.description];
   if (plan.positional) {
     lines.push("", "Arguments:", `  <${plan.positional.name}>  ${scalarLabel(scalarFieldType(plan.positional))}; ${fieldDescription(plan.positional)}`);
   }
@@ -83,7 +84,7 @@ export function formatWorkflowCliHelp(fn: WorkflowCatalogFunction, command = "pi
     const label = field === plan.positional ? `${field.option} <${scalarLabel(scalarFieldType(field))}>` : fieldLabel(field);
     lines.push(`  ${label.padEnd(24)}${fieldDescription(field)}`);
   }
-  lines.push("  --input <json>".padEnd(28) + "JSON input escape hatch for complex schemas", ...launcherHelpLines(), "  -h, --help".padEnd(28) + "Show this help", "", ...foregroundHelp);
+  lines.push("  --input <json>".padEnd(28) + "JSON input escape hatch for complex schemas", ...launcherHelpLines(), "  -h, --help".padEnd(28) + "Show this help", "", ...(bundle ? bundleForegroundHelp : foregroundHelp));
   return `${lines.join("\n")}\n`;
 }
 
@@ -178,11 +179,21 @@ function launcherHelpLines(): string[] {
     "  --".padEnd(28) + "End launcher option parsing; pass later tokens to workflow input",
   ];
 }
+const bundleRecoveryMessage = "Bundle run recovery is not supported by the portable launcher.";
+const forceExitHelp = "If shutdown is stuck after interruption, another Ctrl-C or SIGINT forces exit.";
 const foregroundHelp = [
   "Foreground keys: ←/→ and Enter, P Pause/Cancel pause, S Stop (asks for confirmation).",
-  "Ctrl-C requests a pause, then interrupts immediately on a second press. Without a TTY, SIGINT interrupts immediately.",
+  "Ctrl-C requests a pause, then interrupts on a second press. Without a TTY, the first SIGINT interrupts.",
+  forceExitHelp,
   "Exit codes: 0 completed; 1 failed, refused or stopped; 2 paused, interrupted or budget exhausted.",
   "Follow the printed resume or retry command from the original project directory. Stopped runs are final.",
+];
+const bundleForegroundHelp = [
+  "Foreground keys: Enter or S to select Stop (asks for confirmation); use arrow keys to select Confirm Stop.",
+  "Ctrl-C or SIGINT interrupts the run.",
+  forceExitHelp,
+  "Exit codes: 0 completed; 1 failed, refused or stopped; 2 interrupted or budget exhausted.",
+  bundleRecoveryMessage,
 ];
 function workflowUsage(): string { return [`Usage: piewf run <workflow-name> [workflow arguments] | run --script <path> [--name <workflow-name>] [--input <json>]`, "", "Options:", "  --script <path>".padEnd(28) + "Run a workflow from a JavaScript file", ...launcherHelpLines(), "  -h, --help".padEnd(28) + "Show this help", "", ...foregroundHelp].join("\n") + "\n"; }
 function scriptWorkflowUsage(): string { return [`Usage: piewf run --script <path> [--name <workflow-name>] [--input <json>]`, "", "Options:", "  --script <path>".padEnd(28) + "Workflow JavaScript file to run", "  --name <workflow-name>".padEnd(28) + "Override the workflow name", "  --input <json>".padEnd(28) + "Provide workflow input as JSON", ...launcherHelpLines().slice(0, 2), "  -h, --help".padEnd(28) + "Show this help", "", ...foregroundHelp].join("\n") + "\n"; }
@@ -324,7 +335,7 @@ function stripTrustOptions(rawArgs: readonly string[]): { args: string[]; trustO
   }
   return { args, ...(trustOverride !== undefined ? { trustOverride } : {}) };
 }
-type WorkflowIo = { write: (text: string) => void; stderr: (text: string) => void; cwd?: string; agentDir?: string; trustOverride?: boolean; isTTY?: boolean; signal?: AbortSignal; skillPaths?: readonly string[]; adoption?: { sessionId: string; validate: () => Promise<void> }; stdin?: ReadStream; bundleRecoveryUnsupported?: boolean; setInterrupt?: (interrupt: (() => void) | undefined) => void };
+type WorkflowIo = { write: (text: string) => void; stderr: (text: string) => void; cwd?: string; agentDir?: string; trustOverride?: boolean; isTTY?: boolean; signal?: AbortSignal; skillPaths?: readonly string[]; adoption?: { sessionId: string; validate: () => Promise<void> }; stdin?: ReadStream; bundleRecoveryUnsupported?: boolean; setInterrupt?: (interrupt: (() => void) | undefined) => void; forceInterrupt?: () => void };
 
 type HeadlessWorkflowResult = { content: Array<{ type: string; text: string }>; details?: unknown };
 type HeadlessWorkflowTool = { name: "workflow" | "workflow_retry"; execute: (toolCallId: string, params: Record<string, JsonValue>, signal: AbortSignal | undefined, onUpdate: ((update: unknown) => void) | undefined, context: unknown) => Promise<HeadlessWorkflowResult> };
@@ -536,20 +547,25 @@ async function foreground(runtime: WorkflowRuntime, options: WorkflowIo, execute
   const tty = options.isTTY ?? process.stderr.isTTY;
   const stdin = options.stdin ?? process.stdin;
   const keyboard = tty && stdin.isTTY && process.env.TERM !== "dumb";
+  const canPause = !options.bundleRecoveryUnsupported;
   const preflight = new AbortController();
   let run: PersistedRun | undefined;
   let id: string | undefined;
   let focus = 0;
   let confirmStop = false;
   let ctrlC = false;
+  let interruptRequested = false;
+  let forceRequested = false;
   let pending = Promise.resolve();
   const announce = (next: string) => { if (id !== next) { id = next; options.stderr(`Run ID: ${next}\n`); } };
   const actions = (current: PersistedRun) => {
+    if (interruptRequested && current.state === "interrupted") return "Ctrl-C again to force exit";
     if (!["running", "pausing", "paused", "awaiting_input"].includes(current.state)) return "";
     const pausing = current.state === "pausing";
     const labels = confirmStop ? ["Cancel", "Confirm Stop"] : [pausing ? "Cancel pause (P)" : "Pause (P)", "Stop (S)"];
     const choices = labels.map((label, index) => index === focus ? `[${label}]` : label).join("  ");
     if (confirmStop) return `Stop permanently? ${choices}`;
+    if (!canPause) return "[Stop (S)]";
     if (!pausing) return choices;
     const agents = current.agents.filter((agent) => agent.state === "running").map((agent) => agent.label ?? agent.name);
     const shells = current.activeShells ? [`${String(current.activeShells)} shell`] : [];
@@ -561,6 +577,8 @@ async function foreground(runtime: WorkflowRuntime, options: WorkflowIo, execute
     if (object(value) && object(value.details) && isPersistedRun(value.details.run)) {
       run = value.details.run;
       progress.update(run);
+      // The host publishes the interrupted state only after saving it.
+      if (forceRequested && run.state === "interrupted") forceExit(run.id);
     }
   };
   const control = (action: ForegroundAction) => {
@@ -572,28 +590,34 @@ async function foreground(runtime: WorkflowRuntime, options: WorkflowIo, execute
     });
   };
   const onSignal = () => {
-    if (keyboard && !ctrlC && run?.state === "running") {
+    if (interruptRequested) {
+      forceRequested = true;
+      if (run?.state === "interrupted") forceExit(run.id);
+    } else if (preflight.signal.aborted) { restoreTerminal(); options.forceInterrupt?.(); }
+    else if (keyboard && canPause && !ctrlC && run?.state === "running") {
       ctrlC = true;
       confirmStop = false;
       focus = 0;
       control("pause");
-    } else if (run && ["running", "pausing", "paused", "awaiting_input"].includes(run.state)) control("interrupt");
-    else preflight.abort();
+    } else onAbort();
   };
   const onAbort = () => {
-    if (run && ["running", "pausing", "paused", "awaiting_input"].includes(run.state)) control("interrupt");
-    else preflight.abort();
+    if (run && ["running", "pausing", "paused", "awaiting_input"].includes(run.state)) {
+      if (interruptRequested) return;
+      interruptRequested = true;
+      control("interrupt");
+    } else preflight.abort();
   };
   const onKey = (_text: string, key: Key) => {
     if (key.ctrl && key.name === "c") { onSignal(); return; }
     if (!run) return;
-    if (key.name === "left" || key.name === "right" || key.name === "up" || key.name === "down" || key.name === "tab") focus = 1 - focus;
-    if (!confirmStop && (key.name === "s" || (key.name === "return" && focus === 1))) { confirmStop = true; focus = 0; }
+    if ((canPause || confirmStop) && (key.name === "left" || key.name === "right" || key.name === "up" || key.name === "down" || key.name === "tab")) focus = 1 - focus;
+    if (!confirmStop && (key.name === "s" || (key.name === "return" && (!canPause || focus === 1)))) { confirmStop = true; focus = 0; }
     else if (confirmStop && (key.name === "escape" || key.name === "return")) {
       if (key.name === "return" && focus === 1) control("stop");
       confirmStop = false;
       focus = 0;
-    } else if (!confirmStop && (key.name === "return" || key.name === "p")) {
+    } else if (canPause && !confirmStop && (key.name === "return" || key.name === "p")) {
       if (run.state === "pausing") { ctrlC = false; control("cancel-pause"); }
       else control("pause");
       focus = 0;
@@ -602,6 +626,15 @@ async function foreground(runtime: WorkflowRuntime, options: WorkflowIo, execute
   };
   const wasRaw = stdin.isRaw;
   const wasFlowing = stdin.readableFlowing === true;
+  const restoreTerminal = () => {
+    if (keyboard) { stdin.off("keypress", onKey); stdin.setRawMode(wasRaw); if (!wasFlowing) stdin.pause(); }
+    progress.finish();
+  };
+  function forceExit(runId: string): void {
+    restoreTerminal();
+    options.stderr(options.bundleRecoveryUnsupported ? `${bundleRecoveryMessage}\n` : `Resume: piewf resume ${runId}\n`);
+    options.forceInterrupt?.();
+  }
   options.setInterrupt?.(onSignal);
   options.signal?.addEventListener("abort", onAbort, { once: true });
   if (options.signal?.aborted) onAbort();
@@ -615,17 +648,16 @@ async function foreground(runtime: WorkflowRuntime, options: WorkflowIo, execute
     return 0;
   } catch (error) { failure = error; }
   finally {
+    await pending;
     options.setInterrupt?.(undefined);
     options.signal?.removeEventListener("abort", onAbort);
-    if (keyboard) { stdin.off("keypress", onKey); stdin.setRawMode(wasRaw); if (!wasFlowing) stdin.pause(); }
-    await pending;
-    progress.finish();
+    restoreTerminal();
   }
   // Progress may be coalesced or fail before it shows the last state. Read the persisted outcome while we still own the lease.
   const sessionId = runtime.session.sessionManager.getSessionId();
   const final = id ? await new RunStore(options.cwd ?? process.cwd(), sessionId, id).loadStatus().catch(() => run) : undefined;
   if (options.bundleRecoveryUnsupported && final && ["interrupted", "budget_exhausted", "failed"].includes(final.state)) {
-    options.stderr("Bundle run recovery is not supported by the portable launcher.\n");
+    options.stderr(`${bundleRecoveryMessage}\n`);
     if (final.state !== "failed") return 2;
     throw failure;
   }
@@ -706,7 +738,7 @@ async function runWorkflowCli(rawArgs: readonly string[], options: WorkflowIo): 
     const help = args.slice(1, delimiter < 0 ? undefined : delimiter).some((arg) => arg === "--help" || arg === "-h");
     const fn = runtime.catalog.functions.find((candidate) => candidate.name === name);
     if (!fn) throw new Error(`Unknown workflow function: ${name}`);
-    if (help) { options.write(formatWorkflowCliHelp(fn)); return 0; }
+    if (help) { options.write(formatWorkflowCliHelp(fn, "piewf", options.bundleRecoveryUnsupported)); return 0; }
     const input = parseWorkflowCliArgs(fn.input, args.slice(1));
     return invokeWorkflow({ name: fn.name, fn, args: input }, runtime, options, context);
   });
@@ -913,15 +945,17 @@ export async function runCli(args: readonly string[], options: CliOptions = {}, 
     let interrupt: (() => void) | undefined;
     const earlySignal = new AbortController();
     let signalled = false;
+    const forceInterrupt = () => { process.off("SIGINT", onSignal); process.kill(process.pid, "SIGINT"); };
     const onSignal = () => {
-      if (signalled) { process.off("SIGINT", onSignal); process.kill(process.pid, "SIGINT"); return; }
+      if (interrupt) { interrupt(); return; }
+      if (signalled) { forceInterrupt(); return; }
       signalled = true;
-      if (interrupt) interrupt(); else earlySignal.abort();
+      earlySignal.abort();
     };
     const foregroundCommand = args[0] === "run" || args[0] === "resume" || args[0] === "retry";
     if (foregroundCommand) process.on("SIGINT", onSignal);
     try {
-      const workflowOptions: WorkflowIo = { write, stderr, ...(options.bundleRecoveryUnsupported ? { bundleRecoveryUnsupported: true } : {}), ...(options.cwd !== undefined ? { cwd: options.cwd } : {}), ...(options.agentDir !== undefined ? { agentDir: options.agentDir } : {}), signal: options.signal ? AbortSignal.any([options.signal, earlySignal.signal]) : earlySignal.signal, setInterrupt: (handler) => { interrupt = handler; }, ...(options.stdin ? { stdin: options.stdin } : {}), ...(options.trustOverride !== undefined ? { trustOverride: options.trustOverride } : {}), ...(options.isTTY !== undefined ? { isTTY: options.isTTY } : {}), ...(options.skillPaths?.length ? { skillPaths: [...options.skillPaths] } : {}) };
+      const workflowOptions: WorkflowIo = { write, stderr, ...(options.bundleRecoveryUnsupported ? { bundleRecoveryUnsupported: true } : {}), ...(options.cwd !== undefined ? { cwd: options.cwd } : {}), ...(options.agentDir !== undefined ? { agentDir: options.agentDir } : {}), signal: options.signal ? AbortSignal.any([options.signal, earlySignal.signal]) : earlySignal.signal, setInterrupt: (handler) => { interrupt = handler; }, forceInterrupt, ...(options.stdin ? { stdin: options.stdin } : {}), ...(options.trustOverride !== undefined ? { trustOverride: options.trustOverride } : {}), ...(options.isTTY !== undefined ? { isTTY: options.isTTY } : {}), ...(options.skillPaths?.length ? { skillPaths: [...options.skillPaths] } : {}) };
       if (args[0] === "retry" || args[0] === "resume") return await recoverWorkflowCli(args[0], args.slice(1), workflowOptions);
       if (args[0] === "bundle") return await bundleWorkflowCli(args.slice(1), workflowOptions);
       return args[0] === "run" ? await runWorkflowCli(args.slice(1), workflowOptions) : await exportWorkflowCli(args.slice(1), workflowOptions);

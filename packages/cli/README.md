@@ -30,7 +30,9 @@ piewf bundle <workflow-name> [--name <command>] [--output <directory>] [--force]
 piewf share <run-id>
 ```
 
-Run, resume and retry exit with 0 on success, 2 on interruption or budget exhaustion, and 1 on failure or refusal. Portable bundle launchers do not support recovery of their runs. A further SIGINT forces termination if an operation does not stop.
+Run, resume and retry exit with 0 on success, 2 on interruption or budget exhaustion, and 1 on failure or refusal. In an interactive terminal, the first Ctrl-C requests a pause and the second interrupts. Without a TTY, the first SIGINT interrupts. If shutdown stalls after interruption, one more Ctrl-C or SIGINT forces the process to exit by SIGINT rather than returning 2.
+
+Portable bundle launchers offer Stop but not Pause or run recovery. Ctrl-C interrupts on the first press.
 
 Use `piewf --help` for structured command help. Every command also supports `--help` and `-h`.
 

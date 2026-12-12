@@ -13,12 +13,13 @@ import { createLaunchSnapshot, DEFAULT_SETTINGS, RunStore } from "pi-extensible-
 import { runCli } from "../src/cli.js";
 import { emulateTerminal, fixture, runIsolatedCli, withHome, writeIsolatedCli } from "./workflow-cli-fixture.js";
 
-function startCli(paths: ReturnType<typeof fixture>, args: readonly string[], cli = fileURLToPath(new URL("../src/cli.js", import.meta.url))) {
+function startCli(paths: ReturnType<typeof fixture>, args: readonly string[], cli = fileURLToPath(new URL("../src/cli.js", import.meta.url)), keyboard = false) {
   const child = spawn(process.execPath, [cli, ...args], {
     cwd: paths.cwd,
-    env: { ...process.env, HOME: paths.root, PI_CODING_AGENT_DIR: paths.agentDir, PI_OFFLINE: "1" },
-    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, HOME: paths.root, PI_CODING_AGENT_DIR: paths.agentDir, PI_OFFLINE: "1", TERM: "xterm" },
+    stdio: ["pipe", "pipe", "pipe"],
   });
+  if (!keyboard) child.stdin.end();
   let stdout = "";
   let stderr = "";
   child.stdout.setEncoding("utf8").on("data", (text: string) => { stdout += text; });
@@ -174,7 +175,7 @@ void test("resume enforces retained budget usage and explicit approval in a new 
   assert.equal(printedRunId(approved.stderr), id);
 });
 
-for (const action of ["pause", "cancel-pause", "double-ctrl-c", "stop"] as const) {
+for (const action of ["pause", "cancel-pause", "double-ctrl-c", "stop", "bundle-ctrl-c"] as const) {
   void test(`foreground keyboard: ${action}`, async (t) => {
     const paths = fixture();
     t.after(() => { rmSync(paths.root, { recursive: true, force: true }); });
@@ -213,11 +214,22 @@ for (const action of ["pause", "cancel-pause", "double-ctrl-c", "stop"] as const
     await withHome(paths.root, async () => {
       const completion = runCli(["run", "--script", "workflow.js", "--approve"], {
         cwd: paths.cwd, agentDir: paths.agentDir, isTTY: true, stdin: stdin as unknown as ReadStream,
-        signal: controller.signal, stderr: (text) => { stderr += text; },
+        signal: controller.signal, bundleRecoveryUnsupported: action === "bundle-ctrl-c", stderr: (text) => { stderr += text; },
       }, (text) => { stdout += text; });
       const screen = () => emulateTerminal(stderr, rows).screen.join("\n");
       try {
         await waitFor(() => existsSync(join(paths.cwd, "entered")), "the foreground shell");
+        if (action === "bundle-ctrl-c") {
+          assert.match(screen(), /\[Stop \(S\)\]/);
+          assert.doesNotMatch(screen(), /pause/i);
+          keyboard.write("p\x03");
+          assert.equal(await completion, 2, stderr);
+          assert.match(stderr, /Bundle run recovery is not supported/);
+          assert.doesNotMatch(stderr, /pausing|piewf (resume|retry)/i);
+          const inspected = await startCli(paths, ["inspect", "--summary"]).done;
+          assert.match(inspected.stdout, new RegExp(`${printedRunId(stderr)} workflow interrupted agents=0`));
+          return;
+        }
         assert.match(screen(), /\[Pause \(P\)\] {2}Stop \(S\)/);
         assert.ok(emulateTerminal(stderr, rows).history.every((line) => !line.includes("Pause (P)")));
         if (action === "stop") {
@@ -272,21 +284,34 @@ for (const action of ["pause", "cancel-pause", "double-ctrl-c", "stop"] as const
   });
 }
 
-void test("a further SIGINT terminates a stuck registered operation", async (t) => {
-  const paths = fixture();
-  t.after(() => { rmSync(paths.root, { recursive: true, force: true }); });
-  const definition = `stuck: { description: "Ignore cancellation", input: { type: "object" }, output: { type: "boolean" }, run: async (_input, context) => { const fs = await import("node:fs/promises"); await fs.writeFile(context.run.cwd + "/entered", ""); await new Promise(resolve => setTimeout(resolve, 30000)); return true; } }`;
-  writeFileSync(join(paths.cwd, "workflow.js"), "return await stuck({});");
-  const script = writeIsolatedCli(paths, definition, ["run", "--script", "workflow.js", "--approve"]);
-  const first = startCli(paths, [], script);
-  t.after(() => { first.child.kill("SIGKILL"); });
-  await waitFor(() => existsSync(join(paths.cwd, "entered")), "registered operation");
-  const id = printedRunId(first.stderr());
-  first.child.kill("SIGINT");
-  await delay(500);
-  first.child.kill("SIGINT");
-  const result = await first.done;
-  assert.equal(result.signal, "SIGINT", result.stderr);
-  const inspected = await startCli(paths, ["inspect", "--summary"]).done;
-  assert.match(inspected.stdout, new RegExp(`${id} workflow interrupted`));
-});
+for (const input of ["headless", "keyboard", "TTY signals"] as const) {
+  void test(`a further Ctrl-C forces exit after a stuck operation is interrupted (${input})`, async (t) => {
+    const paths = fixture();
+    t.after(() => { rmSync(paths.root, { recursive: true, force: true }); });
+    const definition = `stuck: { description: "Ignore cancellation", input: { type: "object" }, output: { type: "boolean" }, run: async (_input, context) => { const fs = await import("node:fs/promises"); await fs.writeFile(context.run.cwd + "/entered", ""); await new Promise(resolve => setTimeout(resolve, 30000)); return true; } }`;
+    writeFileSync(join(paths.cwd, "workflow.js"), "return await stuck({});");
+    const script = writeIsolatedCli(paths, definition, ["run", "--script", "workflow.js", "--approve"]);
+    if (input !== "headless") {
+      writeFileSync(script, `Object.defineProperty(process.stderr, "isTTY", { value: true });
+        Object.assign(process.stdin, { isTTY: true, isRaw: false, setRawMode(mode) { this.isRaw = mode; return this; } });
+        ${readFileSync(script, "utf8")}`);
+    }
+    const first = startCli(paths, [], script, input !== "headless");
+    t.after(() => { first.child.kill("SIGKILL"); });
+    const ctrlC = () => input === "keyboard" ? first.child.stdin.write("\x03") : first.child.kill("SIGINT");
+    await waitFor(() => existsSync(join(paths.cwd, "entered")), "registered operation");
+    const id = printedRunId(first.stderr());
+    ctrlC();
+    if (input !== "headless") {
+      await waitFor(() => /Pausing….*Cancel pause/.test(first.stderr()), "pending pause");
+      ctrlC();
+    }
+    await waitFor(() => first.stderr().includes("[interrupted]"), "interrupted run before force exit");
+    ctrlC();
+    const result = await first.done;
+    assert.equal(result.signal, "SIGINT", result.stderr);
+    assert.ok(result.stderr.includes(`Resume: piewf resume ${id}`), result.stderr);
+    const inspected = await startCli(paths, ["inspect", "--summary"]).done;
+    assert.match(inspected.stdout, new RegExp(`${id} workflow interrupted`));
+  });
+}
