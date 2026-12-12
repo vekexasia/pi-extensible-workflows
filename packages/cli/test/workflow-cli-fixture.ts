@@ -1,8 +1,10 @@
-import { spawnSync } from "node:child_process";
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 export function fixture(): { root: string; cwd: string; agentDir: string; settingsPath: string } {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-extensible-workflows-doctor-")));
@@ -33,6 +35,39 @@ export function runIsolatedCli(paths: ReturnType<typeof fixture>, functionDefini
   const result = spawnSync(process.execPath, [script], { cwd: process.cwd(), encoding: "utf8", timeout: 10_000, env: { ...process.env, HOME: paths.root, PI_CODING_AGENT_DIR: paths.agentDir, PI_OFFLINE: "1" } });
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
+export function startCli(paths: ReturnType<typeof fixture>, args: readonly string[], cli = fileURLToPath(new URL("../src/cli.js", import.meta.url)), keyboard = false) {
+  const child = spawn(process.execPath, [cli, ...args], {
+    cwd: paths.cwd,
+    env: { ...process.env, HOME: paths.root, PI_CODING_AGENT_DIR: paths.agentDir, PI_OFFLINE: "1", TERM: "xterm" },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  if (!keyboard) child.stdin.end();
+  let stdout = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8").on("data", (text: string) => { stdout += text; });
+  child.stderr.setEncoding("utf8").on("data", (text: string) => { stderr += text; });
+  const done = new Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }>((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", (code, signal) => { clearTimeout(timeout); resolve({ code, signal, stdout, stderr }); });
+    const timeout = setTimeout(() => { child.kill("SIGKILL"); reject(new Error(`CLI timed out: ${stderr}`)); }, 12_000);
+  });
+  return { child, done, stderr: () => stderr };
+}
+
+export function printedRunId(stderr: string): string {
+  const id = /Run ID: ([0-9a-f-]+)/.exec(stderr)?.[1];
+  assert.ok(id, stderr);
+  return id;
+}
+
+export async function waitFor(condition: () => boolean, description: string) {
+  const end = Date.now() + 8_000;
+  while (!condition()) {
+    assert.ok(Date.now() < end, `Timed out waiting for ${description}`);
+    await delay(15);
+  }
+}
+
 export function emulateTerminal(output: string, rows: number): { history: string[]; screen: string[] } {
   const history: string[] = [];
   const screen = Array.from({ length: rows }, () => "");
