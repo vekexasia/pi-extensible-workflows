@@ -69,7 +69,10 @@ void test("legacy resume and retry do not acquire project access from current ap
 
 for (const [binding, script] of [
   ["an implicit global", "total = 41; return total + 1;"],
+  ["an implicit global after a shell operation", 'await shell("true"); total = 41; return total + 1;'],
   ["a block function", "{ function answer() { return 42; } } return answer();"],
+  ["a helper declared before global initialization", "const f = () => total; total = 41; return f() + 1;"],
+  ["a globalThis assignment", "globalThis.total = 41; return total + 1;"],
 ] as const) {
   for (const action of ["resume", "retry"] as const) {
     void test(`${action} a legacy run using ${binding}`, async (t) => {
@@ -84,6 +87,31 @@ for (const [binding, script] of [
       assert.equal(result.stdout, "42\n");
       if (action === "resume") assert.equal(printedRunId(result.stderr), id);
       else assert.notEqual(printedRunId(result.stderr), id);
+    });
+  }
+}
+
+for (const [dependency, body, guidance] of [
+  ["a conditional global assignment", "if (args && args.mock) projectOnly = () => true; return await projectOnly({});", /Required workflow functions are unavailable: projectOnly/],
+  ["a computed global lookup", "return await globalThis[args.function]({});", /Cannot verify workflow function dependencies/],
+] as const) {
+  for (const action of ["resume", "retry"] as const) {
+    void test(`${action} refuses a legacy run with ${dependency} before execution`, async (t) => {
+      const paths = fixture();
+      t.after(() => { rmSync(paths.root, { recursive: true, force: true }); });
+      const id = randomUUID();
+      const sessionId = SessionManager.inMemory(paths.cwd).getSessionId();
+      const state = action === "resume" ? "interrupted" : "failed";
+      const script = `await shell("touch recovery-started"); ${body}`;
+      await new RunStore(paths.cwd, sessionId, id, paths.root).create({ id, workflowName: "legacy", cwd: paths.cwd, sessionId, state, agents: [], agentSessions: [] }, createLaunchSnapshot({ script, args: { function: "projectOnly" }, metadata: { name: "legacy" }, launchMode: "foreground", settings: DEFAULT_SETTINGS, models: ["openai/gpt"], tools: [], agentConfigurations: {}, schemas: [] }));
+      const result = await startCli(paths, [action, id]).done;
+      assert.equal(result.code, 1, result.stderr);
+      assert.match(result.stderr, guidance);
+      assert.doesNotMatch(result.stderr, /Run ID:/);
+      assert.equal(existsSync(join(paths.cwd, "recovery-started")), false);
+      const inspection = await startCli(paths, ["inspect", "--summary"]).done;
+      assert.equal(inspection.code, 0, inspection.stderr);
+      assert.deepEqual(inspection.stdout.trim().split("\n").map((line) => line.split(" ").slice(0, 4)), [[sessionId, id, "legacy", state]]);
     });
   }
 }

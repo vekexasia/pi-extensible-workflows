@@ -1116,7 +1116,9 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
     const unavailable = snapshot.workflowFunctions?.filter((name) => !Object.hasOwn(globals, name));
     const legacy = headless && unavailable === undefined;
     if (!legacy && !unavailable?.length) return;
-    const required = new Set(scriptWorkflowFunctionReferences(snapshot.script, unavailable).filter((name) => !Object.hasOwn(globals, name)));
+    const references = scriptWorkflowFunctionReferences(snapshot.script, unavailable);
+    if (!references) fail("RESUME_INCOMPATIBLE", "Cannot verify workflow function dependencies: this older run has no function inventory and accesses the sandbox globals indirectly. Use explicit function references and launch a new run.");
+    const required = new Set(references.filter((name) => !Object.hasOwn(globals, name)));
     // Host functions can invoke other functions that the script never names. Check known invocations as well.
     const summary = await store.loadSummary();
     for (const path of [...summary.replayablePaths, ...summary.incompletePaths]) {

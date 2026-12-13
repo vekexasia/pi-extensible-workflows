@@ -255,41 +255,73 @@ function resolveSloppyBlockFunctions(scopes: readonly Scope[], free: Set<object>
   }
 }
 
-/** Find references to unavailable globals, or names outside the standard sandbox for a legacy save with no inventory. */
-export function scriptWorkflowFunctionReferences(script: string, names?: readonly string[]): readonly string[] {
+function isSandboxGlobalObject(node: acorn.AnyNode, free: ReadonlySet<object>, globalThisScope: boolean): boolean {
+  return node.type === "ThisExpression" && globalThisScope || node.type === "Identifier" && node.name === "globalThis" && free.has(node);
+}
+function sandboxMemberName(member: acorn.MemberExpression): string | undefined {
+  return !member.computed && member.property.type === "Identifier" ? member.property.name : literalString(member.property);
+}
+function sandboxBinding(name: string): boolean {
+  return workflowGlobals.has(name) || Reflect.has(vmGlobals, name);
+}
+
+// Only credit unconditional initialization before code that can run workflow expressions
+// (including helper bodies) ahead of the writes. Awaited host calls with static arguments do not run such code.
+function initializedLegacyGlobals(body: readonly acorn.AnyNode[], free: ReadonlySet<object>, implicitWrites: ReadonlySet<object>): Set<string> {
+  const initialized = new Set<string>();
+  const inert = (node: acorn.AnyNode) => node.type === "ArrowFunctionExpression" || node.type === "FunctionExpression" || staticValue(node).known;
+  for (const statement of body) {
+    if (statement.type === "EmptyStatement" || statement.type === "FunctionDeclaration" || statement.type === "VariableDeclaration" && statement.declarations.every(({ id, init }) => id.type === "Identifier" && (!init || inert(init)))) continue;
+    if (statement.type !== "ExpressionStatement") break;
+    const { expression } = statement;
+    if (inert(expression)) continue;
+    if (expression.type === "AwaitExpression" && expression.argument.type === "CallExpression") {
+      const { callee, arguments: args } = expression.argument;
+      if (callee.type === "Identifier" && free.has(callee) && !initialized.has(callee.name) &&
+        (callee.name === "shell" || !sandboxBinding(callee.name)) && args.every((arg) => staticValue(arg).known)) continue;
+    }
+    if (expression.type !== "AssignmentExpression" || expression.operator !== "=" || !inert(expression.right)) break;
+    const { left } = expression;
+    const name = left.type === "Identifier" && implicitWrites.has(left) ? left.name
+      : left.type === "MemberExpression" && isSandboxGlobalObject(left.object, free, true) ? sandboxMemberName(left) : undefined;
+    if (name === undefined || sandboxBinding(name)) break;
+    initialized.add(name);
+  }
+  return initialized;
+}
+
+/** Find references to unavailable globals; undefined means a legacy save has opaque global access. */
+export function scriptWorkflowFunctionReferences(script: string, names?: readonly string[]): readonly string[] | undefined {
   const program = acorn.parse(WORKFLOW_SCRIPT_PREFIX + workflowBody(script) + WORKFLOW_SCRIPT_SUFFIX, { ecmaVersion: "latest", sourceType: "script", ranges: true });
   const scope = analyze(program as unknown as Parameters<typeof analyze>[0], { ecmaVersion: 2026, sourceType: "script", ignoreEval: true });
   const free = new Set<object>(scope.globalScope?.through.map(({ identifier }) => identifier));
   resolveSloppyBlockFunctions(scope.scopes, free);
   const candidates = names && new Set(names);
-  const implicit = candidates ? undefined : scope.globalScope?.implicit.set;
+  const implicitWrites = new Set<object>();
+  if (!candidates) for (const variable of scope.globalScope?.implicit.variables ?? []) {
+    for (const def of variable.defs) if (def.type === "ImplicitGlobalVariable" && free.has(def.name)) implicitWrites.add(def.name);
+  }
+  const wrapper = program.body[0];
+  const initialized = !candidates && wrapper?.type === "ExpressionStatement" && wrapper.expression.type === "ArrowFunctionExpression" && wrapper.expression.body.type === "BlockStatement"
+    ? initializedLegacyGlobals(wrapper.expression.body.body, free, implicitWrites) : undefined;
   const referenced = new Set<string>();
-  const record = (name: string, at: number) => {
-    if (candidates ? !candidates.has(name) : workflowGlobals.has(name) || Reflect.has(vmGlobals, name)) return;
-    // In a legacy save, a sloppy write can create a global. Don't use a later write as
-    // evidence that an earlier read was independent of an extension.
-    if (implicit?.get(name)?.defs.some((def) => {
-      if (def.type !== "ImplicitGlobalVariable" || !free.has(def.name)) return false;
-      const initializer = def.node.type === "AssignmentExpression" ? def.node : def.node.right;
-      return def.name.range?.[0] === at || (initializer.range?.[1] ?? Infinity) <= at;
-    })) return;
-    referenced.add(name);
+  const record = (name: string, access: acorn.AnyNode | undefined) => {
+    if (access?.type === "UnaryExpression" && access.operator === "typeof") return;
+    if (candidates ? candidates.has(name) : !sandboxBinding(name) && (!initialized?.has(name) || access?.type === "UnaryExpression" && access.operator === "delete")) referenced.add(name);
   };
-  const visit = (node: acorn.AnyNode, globalThisScope: boolean, parent?: acorn.AnyNode, grandparent?: acorn.AnyNode): void => {
-    const reference = node.type === "Identifier" && free.has(node);
-    if (node.type === "ThisExpression" && globalThisScope || reference && node.name === "globalThis") {
-      if (parent?.type === "MemberExpression" && parent.object === node) {
-        const name = !parent.computed && parent.property.type === "Identifier" ? parent.property.name : literalString(parent.property);
-        if (name !== undefined) {
-          if (grandparent?.type !== "UnaryExpression" || grandparent.operator !== "typeof") record(name, parent.start);
-        } else for (const candidate of names ?? []) referenced.add(candidate);
-      } else for (const candidate of names ?? []) referenced.add(candidate);
-    } else if (reference && (parent?.type !== "UnaryExpression" || parent.operator !== "typeof")) record(node.name, node.start);
+  const visit = (node: acorn.AnyNode, globalThisScope: boolean, parent?: acorn.AnyNode, grandparent?: acorn.AnyNode): boolean => {
+    if (isSandboxGlobalObject(node, free, globalThisScope)) {
+      const member = parent?.type === "MemberExpression" && parent.object === node ? parent : undefined;
+      const name = member && sandboxMemberName(member);
+      if (name !== undefined) {
+        if (candidates || grandparent?.type !== "AssignmentExpression" || grandparent.operator !== "=" || grandparent.left !== member) record(name, grandparent);
+      } else if (candidates) for (const candidate of candidates) referenced.add(candidate);
+      else return true;
+    } else if (node.type === "Identifier" && free.has(node) && !implicitWrites.has(node)) record(node.name, parent);
     const ownThis = node.type === "FunctionDeclaration" || node.type === "FunctionExpression" || node.type === "StaticBlock";
-    for (const child of astChildren(node)) visit(child, globalThisScope && !ownThis && !(node.type === "PropertyDefinition" && node.value === child), node, parent);
+    return astChildren(node).some((child) => visit(child, globalThisScope && !ownThis && !(node.type === "PropertyDefinition" && node.value === child), node, parent));
   };
-  visit(program, true);
-  return [...referenced];
+  return visit(program, true) ? undefined : [...referenced];
 }
 
 export function instrumentWorkflow(script: string): string {
