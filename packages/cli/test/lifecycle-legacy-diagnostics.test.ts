@@ -91,6 +91,7 @@ for (const [binding, script] of [
         const result = await startCli(paths, [action, id]).done;
         assert.equal(result.code, 1, result.stderr);
         assert.match(result.stderr, /could not verify initialization or availability for: total/i);
+        assert.match(result.stderr, /launch a new run/i);
         assert.doesNotMatch(result.stderr, /required workflow functions are unavailable|restore .*extensions|project access/i);
         assert.doesNotMatch(result.stderr, /Run ID:/);
       });

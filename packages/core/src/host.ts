@@ -1134,7 +1134,7 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
         : "Restore the original extensions and their project approval if needed.";
       fail("RESUME_INCOMPATIBLE", `Required workflow functions are unavailable: ${[...required].join(", ")}. ${guidance}`);
     }
-    if (legacy && unresolved.length) fail("RESUME_INCOMPATIBLE", `Cannot verify workflow function dependencies: this older run has no function inventory. Recovery could not verify initialization or availability for: ${unresolved.join(", ")}. Check how the saved script defines or obtains these names.`);
+    if (legacy && unresolved.length) fail("RESUME_INCOMPATIBLE", `Cannot verify workflow function dependencies: this older run has no function inventory. Recovery could not verify initialization or availability for: ${unresolved.join(", ")}. Recovery stays refused until this can be verified; launch a new run instead.`);
   };
   const resumeLaunchPrologue = async (input: {
     snapshot: Readonly<LaunchSnapshot>;
