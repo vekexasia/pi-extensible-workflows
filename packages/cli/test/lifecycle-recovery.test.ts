@@ -110,3 +110,96 @@ for (const action of ["resume", "retry"] as const) {
     }
   });
 }
+
+void test("legacy resume and retry do not acquire project access from current approval", async (t) => {
+  const paths = fixture();
+  t.after(() => { rmSync(paths.root, { recursive: true, force: true }); });
+  const extension = fileURLToPath(new URL("../../../core/dist/src/index.js", import.meta.url));
+  writeFileSync(join(paths.cwd, ".pi", "settings.json"), JSON.stringify({ extensions: ["./project-function.mjs"] }));
+  writeFileSync(join(paths.agentDir, "settings.json"), JSON.stringify({ defaultProjectTrust: "always" }));
+  writeFileSync(join(paths.cwd, ".pi", "project-function.mjs"), `
+    import { writeFileSync } from "node:fs";
+    import { registerWorkflowExtension } from ${JSON.stringify(extension)};
+    export default function () { registerWorkflowExtension({ version: "1.0.0", headline: "Legacy trust fixture", source: import.meta.url, functions: {
+      projectOnly: { description: "Project operation", input: {type: "object"}, output: {type: "boolean"},
+        run: (_input, context) => { writeFileSync(context.run.cwd + "/project-only", ""); return true; },
+      },
+    }}); }
+  `);
+  const sessionId = SessionManager.inMemory(paths.cwd).getSessionId();
+  for (const action of ["resume", "retry"] as const) {
+    const state = action === "resume" ? "interrupted" : "failed";
+    // These are pre-upgrade snapshots: neither project trust nor the function inventory was recorded.
+    for (const script of ["return await projectOnly({});", 'return typeof projectOnly;']) {
+      const id = randomUUID();
+      await new RunStore(paths.cwd, sessionId, id, paths.root).create({ id, workflowName: "legacy", cwd: paths.cwd, sessionId, state, agents: [], agentSessions: [] }, createLaunchSnapshot({ script, args: null, metadata: { name: "legacy" }, launchMode: "foreground", settings: DEFAULT_SETTINGS, models: ["openai/gpt"], tools: [], agentConfigurations: {}, schemas: [] }));
+      if (script.includes("await")) {
+        const blocked = await startCli(paths, [action, id, "--approve"]).done;
+        assert.equal(blocked.code, 1, blocked.stderr);
+        assert.match(blocked.stderr, /original.*project.*not recorded.*without --approve.*new run/i);
+        assert.doesNotMatch(blocked.stderr, /Run ID:/);
+        const inspected = await startCli(paths, ["inspect", "--summary"]).done;
+        assert.match(inspected.stdout, new RegExp(`${id} legacy ${state}`));
+      } else {
+        const recovered = await startCli(paths, [action, id]).done;
+        assert.equal(recovered.code, 0, recovered.stderr);
+        assert.equal(recovered.stdout, '"undefined"\n');
+      }
+      assert.equal(existsSync(join(paths.cwd, "project-only")), false);
+    }
+  }
+});
+
+for (const action of ["resume", "retry"] as const) {
+  void test(`${action} checks required functions without requiring unused extensions`, async (t) => {
+    const paths = fixture();
+    t.after(() => { rmSync(paths.root, { recursive: true, force: true }); });
+    const extension = fileURLToPath(new URL("../../../core/dist/src/index.js", import.meta.url));
+    const writeExtension = (name: string, run: string) => {
+      const entry = join(paths.agentDir, `${name}.mjs`);
+      writeFileSync(entry, `
+        import { existsSync } from "node:fs";
+        import { registerWorkflowExtension } from ${JSON.stringify(extension)};
+        export default function () { registerWorkflowExtension({ version: "1.0.0", headline: ${JSON.stringify(name)}, source: import.meta.url, functions: {
+          ${name}: { description: "Fixture operation", input: {type: "object"}, output: {type: "boolean"}, run: ${run} },
+        }}); }
+      `);
+      return entry;
+    };
+    const required = writeExtension("finishRun", `(_input, context) => {
+      if (!existsSync(context.run.cwd + "/ready")) throw new Error("not ready");
+      return true;
+    }`);
+    const unused = writeExtension("unusedFn", "() => true");
+    const added = writeExtension("addedFn", "() => true");
+    const configure = (...extensions: string[]) => { writeFileSync(join(paths.agentDir, "settings.json"), JSON.stringify({ extensions })); };
+    configure(required, unused);
+    const shell = action === "resume" ? 'touch entered; i=0; until test -f ready; do i=$((i+1)); test $i -lt 240 || exit 1; sleep 0.05; done' : "touch entered";
+    writeFileSync(join(paths.cwd, "workflow.js"), `
+      await shell(${JSON.stringify(shell)}, { timeoutMs: 12000 });
+      const finish = ${action === "resume" ? "finishRun" : 'globalThis["finishRun"]'};
+      return { unusedFn: await finish({}), added: typeof addedFn };
+    `);
+    const first = startCli(paths, ["run", "--script", "workflow.js"]);
+    t.after(() => { first.child.kill("SIGKILL"); });
+    await waitFor(() => existsSync(join(paths.cwd, "entered")), "first operation starts");
+    if (action === "resume") first.child.kill("SIGINT");
+    const launched = await first.done;
+    assert.equal(launched.code, action === "resume" ? 2 : 1, launched.stderr);
+    const id = printedRunId(launched.stderr);
+    writeFileSync(join(paths.cwd, "ready"), "");
+
+    configure(unused, added);
+    const refused = await startCli(paths, [action, id]).done;
+    assert.equal(refused.code, 1, refused.stderr);
+    assert.match(refused.stderr, /Required workflow functions are unavailable: finishRun/);
+    assert.doesNotMatch(refused.stderr, /Run ID:/);
+
+    configure(required, added);
+    const recovered = await startCli(paths, [action, id]).done;
+    assert.equal(recovered.code, 0, recovered.stderr);
+    assert.deepEqual(JSON.parse(recovered.stdout), { unusedFn: true, added: "undefined" });
+    if (action === "resume") assert.equal(printedRunId(recovered.stderr), id);
+    else assert.notEqual(printedRunId(recovered.stderr), id);
+  });
+}

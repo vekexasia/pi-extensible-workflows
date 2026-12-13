@@ -91,3 +91,64 @@ for (const input of ["headless", "keyboard", "TTY signals", "confirmed Stop", "k
     }
   });
 }
+
+for (const input of ["SIGINT", "double Ctrl-C", "Stop"] as const) {
+  void test(`${input} releases the run even while a detached descendant holds the shell pipe`, { skip: process.platform === "win32" }, async (t) => {
+    const paths = fixture();
+    const pidFile = join(paths.cwd, "descendant");
+    t.after(() => {
+      if (existsSync(pidFile)) {
+        try { process.kill(Number(readFileSync(pidFile, "utf8")), "SIGKILL"); } catch { /* Already exited. */ }
+      }
+      rmSync(paths.root, { recursive: true, force: true });
+    });
+    writeFileSync(join(paths.cwd, "pipe-holder.cjs"), `
+      const child = require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 8000)"], { detached: true, stdio: "inherit" });
+      require("node:fs").writeFileSync("descendant", String(child.pid));
+      child.unref();
+    `);
+    const command = 'if test -f release; then touch reran; else node pipe-holder.cjs; fi';
+    const nested = input === "double Ctrl-C";
+    const definition = `nestedPipe: { description: "Run the shell", input: {type: "object"}, output: {type: "boolean"},
+      run: async (_input, context) => { await context.shell(${JSON.stringify(command)}); return true; } }`;
+    writeFileSync(join(paths.cwd, "workflow.js"), nested ? "return await nestedPipe({});" : `await shell(${JSON.stringify(command)}); return true;`);
+    const args = ["run", "--script", "workflow.js"];
+    const keyboard = input !== "SIGINT";
+    let first: ReturnType<typeof startCli>;
+    if (keyboard) {
+      const script = writeIsolatedCli(paths, definition, args);
+      writeFileSync(script, `Object.defineProperty(process.stderr, "isTTY", { value: true });
+        Object.assign(process.stdin, { isTTY: true, isRaw: false, setRawMode(mode) { this.isRaw = mode; return this; } });
+        ${readFileSync(script, "utf8")}`);
+      first = startCli(paths, [], script, true);
+    } else first = startCli(paths, args);
+    t.after(() => { first.child.kill("SIGKILL"); });
+    await waitFor(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").length > 0, "detached pipe holder");
+    const id = printedRunId(first.stderr());
+    if (input === "Stop") first.child.stdin.write("s\x1b[C\r");
+    else if (input === "SIGINT") first.child.kill("SIGINT");
+    else {
+      first.child.stdin.write("\x03");
+      await waitFor(() => /Pausing….*Cancel pause/.test(first.stderr()), "pending pause");
+      first.child.stdin.write("\x03");
+    }
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    const result = await Promise.race([first.done, new Promise<never>((_, reject) => {
+      deadline = setTimeout(() => { reject(new Error(`CLI still open after cancellation: ${first.stderr()}`)); }, 3500);
+    })]).finally(() => { clearTimeout(deadline); });
+    assert.equal(result.code, input === "Stop" ? 1 : 2, result.stderr);
+    process.kill(Number(readFileSync(pidFile, "utf8")), 0); // The holder is still alive; its pipe cannot delay exit.
+    const inspected = await startCli(paths, ["inspect", "--json"]).done;
+    assert.equal(inspected.code, 0, inspected.stderr);
+    const { sessions } = JSON.parse(inspected.stdout) as { sessions: PersistedSessionSummary[] };
+    const persisted = sessions.flatMap(({ runs }) => runs).find(({ runId }) => runId === id);
+    assert.equal(persisted?.state, input === "Stop" ? "stopped" : "interrupted");
+    assert.deepEqual(persisted.replayablePaths, [], "no cancelled operation was journaled as a success");
+    writeFileSync(join(paths.cwd, "release"), "");
+    const resumed = nested ? runIsolatedCli(paths, definition, ["resume", id]) : await startCli(paths, ["resume", id]).done;
+    assert.equal("status" in resumed ? resumed.status : resumed.code, input === "Stop" ? 1 : 0, resumed.stderr);
+    if (input === "Stop") assert.match(resumed.stderr, /stopped and cannot be resumed or retried/);
+    else assert.equal(printedRunId(resumed.stderr), id);
+    assert.equal(existsSync(join(paths.cwd, "reran")), input !== "Stop", "cancelled shell must not replay as a success");
+  });
+}

@@ -15,7 +15,7 @@ import { retainTerminalRuns } from "./retention.js";
 import type { PersistedRun, WorktreeReference } from "./persistence.js";
 import { validateBudget, WorkflowBudgetRuntime } from "./budget.js";
 import { SerialLane, asWorkflowError, createLaunchSnapshot, errorCode, errorText, fail, isNodeError, jsonValue, modelAliasErrorName, object, parseModelReference, positiveInteger, reachableTools, resolveModelReference, VIRTUAL_MODEL_PROVIDER, sanitizeDisplayText, validateModelAliases } from "./utils.js";
-import { loadCodemodeToolsSetting, preflight, resolveAgentResourcePolicy, staticAgentPreparationOptions, resolveWorkflowSettings, validateCheckpoint, validateModelAliasAvailability, validateWorkflowLaunchWithRegistry, workflowProjectSettingsPath, workflowSettingsPath, workflowToolExposure } from "./validation.js";
+import { loadCodemodeToolsSetting, preflight, resolveAgentResourcePolicy, scriptWorkflowFunctionReferences, staticAgentPreparationOptions, resolveWorkflowSettings, validateCheckpoint, validateModelAliasAvailability, validateWorkflowLaunchWithRegistry, workflowProjectSettingsPath, workflowSettingsPath, workflowToolExposure } from "./validation.js";
 import { beginWorkflowExtensionLoading, loadingRegistry, resetWorkflowRegistryIfIdle, retainWorkflowRegistry, type WorkflowRegistryApi } from "./registry.js";
 import { agentHandleTurnPath, agentIdentityPath, agentWorktree, encoded, executeShellCommand, persistActiveAgentAttempt, persistAgentAttempts, readShellResult, runWorkflow, shellIdentityPath, toolIdentityPath } from "./execution.js";
 import { prepareScriptToolLoadout, scriptTool, scriptToolContext, scriptToolValue, validateScriptToolReferences } from "./script-tools.js";
@@ -1110,11 +1110,17 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
   const activeSnapshotTools = (tools: readonly string[], active: ReadonlySet<string> | "session") => active === "session"
     ? new Set(tools.filter((tool) => reachableTools(pi).includes(tool) && tool !== "workflow_catalog"))
     : new Set(tools.filter((tool) => active.has(tool) || tool === "workflow_catalog"));
-  const validateRecoveryCapabilities = (snapshot: Readonly<LaunchSnapshot>, trustedProject: boolean): void => {
+  const validateRecoveryCapabilities = async (store: RunStore, snapshot: Readonly<LaunchSnapshot>, trustedProject: boolean): Promise<void> => {
     if (snapshot.projectTrusted === false && trustedProject) fail("RESUME_INCOMPATIBLE", "The original run did not allow project resources. Recover without project approval.");
     const globals = registry.globals();
     const unavailable = snapshot.workflowFunctions?.filter((name) => !Object.hasOwn(globals, name));
-    if (unavailable?.length) fail("RESUME_INCOMPATIBLE", `Required workflow functions are unavailable: ${unavailable.join(", ")}. Restore the original extensions and their project approval if needed.`);
+    if (!unavailable?.length) return;
+    const required = new Set(scriptWorkflowFunctionReferences(snapshot.script, unavailable));
+    // Host functions can invoke other functions that the script never names. Check known invocations as well.
+    const summary = await store.loadSummary();
+    const seen = new Set([...summary.replayablePaths, ...summary.incompletePaths].filter((path) => path.startsWith("function/")).map((path) => path.split("/").at(-2)));
+    for (const name of unavailable) if (seen.has(operationPath(name))) required.add(name);
+    if (required.size) fail("RESUME_INCOMPATIBLE", `Required workflow functions are unavailable: ${[...required].join(", ")}. Restore the original extensions and their project approval if needed.`);
   };
   const resumeLaunchPrologue = async (input: {
     snapshot: Readonly<LaunchSnapshot>;
@@ -1129,7 +1135,6 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
     blockedAliasTargets?: Readonly<Record<string, string>>;
     withPreflight: boolean;
   }) => {
-    if (input.withPreflight) validateRecoveryCapabilities(input.snapshot, input.trustedProject);
     const active = new Set(reachableTools(pi).filter((tool) => !INTERNAL_WORKFLOW_TOOLS.includes(tool)));
     const missing = input.snapshot.tools.filter((tool) => tool !== "workflow_catalog").find((tool) => !active.has(tool));
     if (missing) throw new WorkflowError("RESUME_INCOMPATIBLE", `Required tool is unavailable: ${missing}`);

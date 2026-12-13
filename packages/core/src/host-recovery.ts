@@ -28,7 +28,7 @@ export type WorkflowRecoveryDependencies = {
   createAgentExecutor: (root: Omit<AgentExecutionRoot, "agentDir" | "agentSetupHooks">) => WorkflowAgentExecutor;
   activeSnapshotTools: (tools: readonly string[], active: ReadonlySet<string> | "session") => Set<string>;
   frozenResourcePolicy: (policy: AgentResourcePolicy) => () => AgentResourcePolicy;
-  validateRecoveryCapabilities: (snapshot: Readonly<LaunchSnapshot>, trustedProject: boolean) => void;
+  validateRecoveryCapabilities: (store: RunStore, snapshot: Readonly<LaunchSnapshot>, trustedProject: boolean) => Promise<void>;
   resolveLaunchPrologue: (input: { snapshot: Readonly<LaunchSnapshot>; cwd: string; trustedProject: boolean; rootModel: ModelSpec; modelRegistry?: WorkflowRecoveryContext["modelRegistry"]; signal: AbortSignal; resolvedAliases?: Readonly<Record<string, string>>; resolvedDynamicAliasNames?: readonly string[]; blockedAliases?: ReadonlySet<string>; blockedAliasTargets?: Readonly<Record<string, string>>; withPreflight: boolean }) => Promise<{ active: Set<string>; settingsPath: string; currentPolicy: AgentResourcePolicy; previousAliases: Readonly<Record<string, string>>; knownModels: ReadonlySet<string>; availableModels: ReadonlySet<string>; currentAliases: Readonly<Record<string, string>>; dynamicAliasNames: readonly string[]; blockedAliases: ReadonlySet<string>; blockedAliasTargets: Readonly<Record<string, string>>; snapshot: Readonly<LaunchSnapshot>; script: string | undefined }>;
   workflowAgentHandler: (store: RunStore, metadata: WorkflowMetadata, lifecycle: RunLifecycle, executor: WorkflowAgentExecutor, cwd: string, runId: string) => (prompt: string, options: Readonly<Record<string, JsonValue>>, signal: AbortSignal, identity: AgentIdentity) => Promise<JsonValue>;
   shellForRun: (store: RunStore, metadata: WorkflowMetadata, lifecycle: RunLifecycle, command: string, options: ShellOptions, signal: AbortSignal, identity: ShellIdentity) => Promise<ShellResult>;
@@ -122,6 +122,7 @@ export function createWorkflowRecovery(deps: WorkflowRecoveryDependencies) {
     await run.store.validateRetrySource();
     await run.store.validateBorrowedWorktrees();
     assertResumableSnapshot(loaded.snapshot);
+    await validateRecoveryCapabilities(run.store, loaded.snapshot, trustedProject);
     const rootModel = context?.model ? { ...run.model, provider: context.model.provider, model: context.model.id } : run.model;
     const controller = new AbortController();
     if (context?.signal?.aborted) controller.abort(); else { context?.signal?.addEventListener("abort", () => { controller.abort(); }, { once: true }); }
@@ -225,7 +226,7 @@ export function createWorkflowRecovery(deps: WorkflowRecoveryDependencies) {
     assertExpectedWorkflowState(expectedState, loaded.run.state);
     if (loaded.run.state !== "budget_exhausted") throw new WorkflowError("RESUME_INCOMPATIBLE", workflowRecoveryGuidance("resume", loaded.run.state));
     await refusePendingCheckpoint(run.store, resumeHostContext(context).headless);
-    validateRecoveryCapabilities(loaded.snapshot, projectTrusted(context));
+    await validateRecoveryCapabilities(run.store, loaded.snapshot, projectTrusted(context));
     const currentBudget = validateBudget(loaded.run.budget ?? loaded.snapshot.budget);
     const patch = rawPatch === undefined ? {} : validateBudgetPatch(rawPatch);
     const nextBudget = mergeBudget(currentBudget, patch);
@@ -297,6 +298,7 @@ export function createWorkflowRecovery(deps: WorkflowRecoveryDependencies) {
       await sourceStore.validateRetrySource();
       await sourceStore.validateBorrowedWorktrees();
       assertResumableSnapshot(loaded.snapshot);
+      await validateRecoveryCapabilities(sourceStore, loaded.snapshot, trustedProject);
       const modelRegistry = resumeHostContext(context).modelRegistry;
       const hostModel = object(host.model) && typeof host.model.provider === "string" && typeof host.model.id === "string" ? { provider: host.model.provider, id: host.model.id } : { provider: "", id: "" };
       const rootModel: ModelSpec = { provider: hostModel.provider, model: hostModel.id, thinking: pi.getThinkingLevel() };

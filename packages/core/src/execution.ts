@@ -462,8 +462,7 @@ export function readShellResult(value: unknown): ShellResult {
 export function agentWorktree(identity: AgentIdentity): { worktreeOwner?: string } {
   return identity.worktreeOwner ? { worktreeOwner: identity.worktreeOwner } : {};
 }
-function shellProcessKill(child: ChildProcess): void {
-  let forceKill: ReturnType<typeof setTimeout> | undefined;
+function shellProcessKill(child: ChildProcess): Promise<void> {
   const killProcessTree = (signal: "SIGTERM" | "SIGKILL") => {
     try {
       if (child.pid && process.platform !== "win32") process.kill(-child.pid, signal);
@@ -475,10 +474,22 @@ function shellProcessKill(child: ChildProcess): void {
       try { child.kill(signal); } catch { /* The process may already have exited. */ }
     }
   };
-  child.once("close", () => { if (forceKill) clearTimeout(forceKill); });
-  killProcessTree("SIGTERM");
-  forceKill = setTimeout(() => { forceKill = undefined; killProcessTree("SIGKILL"); }, 1000);
-  forceKill.unref();
+  return new Promise((resolve) => {
+    const onClose = () => {
+      if (child.pid && process.platform !== "win32") {
+        // The shell can exit before another member of its group has honored SIGTERM.
+        try { process.kill(-child.pid, 0); return; } catch { /* The group is gone. */ }
+      }
+      clearTimeout(forceKill);
+      resolve();
+    };
+    const forceKill = setTimeout(() => { child.off("close", onClose); killProcessTree("SIGKILL"); resolve(); }, 1000);
+    child.once("close", onClose);
+    killProcessTree("SIGTERM");
+    // Descendants outside the owned group may still hold the write ends. They cannot delay teardown.
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+  });
 }
 export function executeShellCommand(command: string, options: ShellOptions, signal: AbortSignal, cwd = process.cwd()): Promise<ShellResult> {
   return new Promise((resolve, reject) => {
@@ -487,7 +498,6 @@ export function executeShellCommand(command: string, options: ShellOptions, sign
     try { child = spawn(command, { shell: true, cwd, env: { ...process.env, ...(options.env ?? {}) }, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] }); }
     catch (error) { reject(new WorkflowError("SHELL_FAILED", errorText(error))); return; }
     let settled = false;
-    let timedOut = false;
     let outputBytes = 0;
     let timeout: ReturnType<typeof setTimeout> | undefined;
     const stdoutDecoder = new StringDecoder("utf8");
@@ -502,10 +512,9 @@ export function executeShellCommand(command: string, options: ShellOptions, sign
       if (settled) return;
       settled = true;
       cleanup();
-      shellProcessKill(child);
-      reject(error);
+      void shellProcessKill(child).then(() => { reject(error); });
     };
-    const onAbort = () => { shellProcessKill(child); };
+    const onAbort = () => { failShell(new WorkflowError("CANCELLED", "Workflow cancelled")); };
     const capture = (target: "stdout" | "stderr", chunk: Buffer) => {
       if (settled) return;
       outputBytes += chunk.byteLength;
@@ -521,14 +530,12 @@ export function executeShellCommand(command: string, options: ShellOptions, sign
       cleanup();
       stdout += stdoutDecoder.end();
       stderr += stderrDecoder.end();
-      if (signal.aborted) { reject(new WorkflowError("CANCELLED", "Workflow cancelled")); return; }
-      if (timedOut) { reject(new WorkflowError("SHELL_FAILED", `Shell command timed out after ${String(options.timeoutMs)}ms`)); return; }
       const result = { exitCode: exitCode === null ? null : exitCode, stdout, stderr };
       try { encodedRpcResult(Number.MAX_SAFE_INTEGER, result); } catch (error) { reject(error instanceof WorkflowError ? error : new WorkflowError("RPC_LIMIT_EXCEEDED", errorText(error))); return; }
       resolve(result);
     });
     signal.addEventListener("abort", onAbort, { once: true });
-    if (options.timeoutMs !== undefined) timeout = setTimeout(() => { timedOut = true; shellProcessKill(child); }, options.timeoutMs);
+    if (options.timeoutMs !== undefined) timeout = setTimeout(() => { failShell(new WorkflowError("SHELL_FAILED", `Shell command timed out after ${String(options.timeoutMs)}ms`)); }, options.timeoutMs);
   });
 }
 /** The wire shape of a host-side failure: the code, the message, and the authored flag that tells the worker whether the text is safe to surface verbatim. */

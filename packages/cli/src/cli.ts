@@ -242,6 +242,7 @@ function recoveryUsage(action: "resume" | "retry"): string {
     "", resume ? "Continue the same interrupted or budget-exhausted run, replaying completed operations. Use retry for failed runs." : "Retry a failed run as a child, replaying completed operations. Use resume for interrupted or budget-exhausted runs.",
     "The run is looked up in sessions of the current project; use the original directory.",
     "A live session owner prevents recovery. Completed and stopped runs are final.",
+    "Project access cannot exceed the original approval. Older runs without recorded approval recover without project resources.",
     ...(resume ? ["For exhausted budgets, raise every exhausted hard limit or remove it with null.", "Example: --budget '{\"durationMs\":{\"hard\":null}}' --approve-budget", "Budget approval is separate from project trust (--approve)."] : []),
     "", "Options:", ...launcherHelpLines().slice(0, 2), "  -h, --help".padEnd(28) + "Show this help", "", ...foregroundHelp,
   ].join("\n") + "\n";
@@ -335,7 +336,7 @@ function stripTrustOptions(rawArgs: readonly string[]): { args: string[]; trustO
   }
   return { args, ...(trustOverride !== undefined ? { trustOverride } : {}) };
 }
-type WorkflowIo = { write: (text: string) => void; stderr: (text: string) => void; cwd?: string; agentDir?: string; trustOverride?: boolean; isTTY?: boolean; signal?: AbortSignal; skillPaths?: readonly string[]; adoption?: { sessionId: string; projectTrusted?: boolean; validate: (projectTrusted: boolean) => Promise<void> }; stdin?: ReadStream; bundleRecoveryUnsupported?: boolean; setInterrupt?: (interrupt: (() => void) | undefined) => void; forceInterrupt?: () => void };
+type WorkflowIo = { write: (text: string) => void; stderr: (text: string) => void; cwd?: string; agentDir?: string; trustOverride?: boolean; isTTY?: boolean; signal?: AbortSignal; skillPaths?: readonly string[]; adoption?: { sessionId: string; projectTrusted: boolean; validate: (projectTrusted: boolean) => Promise<void> }; stdin?: ReadStream; bundleRecoveryUnsupported?: boolean; setInterrupt?: (interrupt: (() => void) | undefined) => void; forceInterrupt?: () => void };
 
 type HeadlessWorkflowResult = { content: Array<{ type: string; text: string }>; details?: unknown };
 type HeadlessWorkflowTool = { name: "workflow" | "workflow_retry"; execute: (toolCallId: string, params: Record<string, JsonValue>, signal: AbortSignal | undefined, onUpdate: ((update: unknown) => void) | undefined, context: unknown) => Promise<HeadlessWorkflowResult> };
@@ -781,16 +782,23 @@ async function recoverWorkflowCli(action: "retry" | "resume", rawArgs: readonly 
   const sessionId = requiredArg(sessions, 0);
   const source = new RunStore(cwd, sessionId, id);
   const { snapshot } = await source.load();
+  const requiresTrust = hasTrustRequiringProjectResources(cwd);
   const validate = async (trusted: boolean) => {
     const { state } = await source.loadStatus();
-    const approval = snapshot.projectTrusted && hasTrustRequiringProjectResources(cwd) ? " --approve" : "";
+    const approval = snapshot.projectTrusted && requiresTrust ? " --approve" : "";
     if (state === "completed" || state === "stopped") throw new Error(`Run ${id} is ${state} and cannot be resumed or retried; launch a new run`);
     if (action === "resume" && state === "failed") throw new Error(`Run ${id} failed. Use piewf retry ${id}${approval}`);
     if (action === "retry" && state !== "failed") throw new Error(`Run ${id} is ${state}; only failed runs can be retried. Use piewf resume ${id}${approval}`);
     if (snapshot.projectTrusted === false && trustOverride === true) throw new Error("The original run did not allow project resources. Recover without --approve.");
+    if (snapshot.projectTrusted === undefined && requiresTrust) {
+      const message = "The original run's project approval was not recorded. Recover without --approve, or launch a new run if it needs project resources.";
+      if (trustOverride === true) throw new Error(message);
+      options.stderr(`${message}\n`);
+    }
     if (approval && !trusted) throw new Error(`This run needs fresh project approval. Use piewf ${action} ${id} --approve if you trust this project.`);
   };
-  return withWorkflowRuntime({ ...options, adoption: { sessionId, validate, ...(snapshot.projectTrusted === undefined ? {} : { projectTrusted: snapshot.projectTrusted }) }, ...(trustOverride !== undefined ? { trustOverride } : {}) }, async (runtime, context) => {
+  // Older saves have no recorded approval. Do not let current settings or flags grant it during adoption.
+  return withWorkflowRuntime({ ...options, adoption: { sessionId, validate, projectTrusted: snapshot.projectTrusted === true }, ...(trustOverride !== undefined ? { trustOverride } : {}) }, async (runtime, context) => {
     const summary = await source.loadSummary();
     const completed = new Set(summary.replayablePaths);
     const remaining = summary.incompletePaths.filter((path) => !completed.has(path));

@@ -218,6 +218,23 @@ export function scriptToolReferences(script: string): string[] | undefined {
   return opaque(parseWorkflow(body)) ? undefined : [...names];
 }
 
+/** Find references to candidate globals without executing the workflow. Opaque global access may need any of them. */
+export function scriptWorkflowFunctionReferences(script: string, names: readonly string[]): readonly string[] {
+  const candidates = new Set(names);
+  const referenced = new Set<string>();
+  const visit = (node: acorn.AnyNode, parent?: acorn.AnyNode): boolean => {
+    if (node.type === "Identifier" && (parent?.type === "MemberExpression" && parent.property === node && !parent.computed || parent?.type === "Property" && parent.key === node && !parent.computed && !parent.shorthand)) return false;
+    if (node.type === "ThisExpression" || node.type === "Identifier" && node.name === "globalThis") {
+      if (parent?.type !== "MemberExpression" || parent.object !== node) return true;
+      const name = !parent.computed && parent.property.type === "Identifier" ? parent.property.name : literalString(parent.property);
+      if (name === undefined) return true;
+      if (candidates.has(name)) referenced.add(name);
+    } else if (node.type === "Identifier" && candidates.has(node.name)) referenced.add(node.name);
+    return astChildren(node).some((child) => visit(child, node));
+  };
+  return visit(parseWorkflow(script)) ? names : [...referenced];
+}
+
 export function instrumentWorkflow(script: string): string {
   const body = workflowBody(script);
   if (!body.trim()) return body;
