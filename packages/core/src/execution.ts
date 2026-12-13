@@ -8,7 +8,7 @@ import type { AgentAttempt } from "./agent-execution.js";
 import type { AgentIdentity, AgentAttemptSummary, FunctionIdentity, JsonValue, ShellIdentity, ShellOptions, ShellResult, ToolIdentity, WorkflowAgentSessionReference, WorkflowBridge, WorkflowErrorCode, WorkflowExecution, WorkflowFunctionContext } from "./types.js";
 import { WorkflowError, sumAccounting, zeroAccounting } from "./types.js";
 import { asWorkflowError, errorText, fail, isWorkflowAuthored, isWorkflowErrorCode, jsonDigest, jsonValue, markWorkflowAuthored, object, positiveInteger } from "./utils.js";
-import { DISABLED_WORKFLOW_GLOBALS, instrumentWorkflow, validateAgentOptions, validateShellCommand, validateShellOptions } from "./validation.js";
+import { DISABLED_WORKFLOW_GLOBALS, WORKFLOW_SCRIPT_PREFIX, WORKFLOW_SCRIPT_SUFFIX, instrumentWorkflow, validateAgentOptions, validateShellCommand, validateShellOptions } from "./validation.js";
 
 export const RPC_LIMIT_BYTES = 10 * 1024 * 1024;
 type WorkerErrorShape = { code?: string; message: string; authored?: boolean; failedAt?: string };
@@ -393,7 +393,7 @@ for (const [name, fn] of Object.entries(functions)) Object.defineProperty(sandbo
 for (const name of ${JSON.stringify(DISABLED_WORKFLOW_GLOBALS)}) sandbox[name] = undefined;
 const context = vm.createContext(sandbox, { codeGeneration: { strings: false, wasm: false } });
 const body = config.script;
-Promise.resolve().then(() => new vm.Script("(async(__pi_extensible_workflows_agent,__pi_extensible_workflows_withWorktree,__pi_extensible_workflows_shell)=>{" + body + "\n})", { filename: "workflow.js" }).runInContext(context)(internalAgent, internalWithWorktree, internalShell))
+Promise.resolve().then(() => new vm.Script(${JSON.stringify(WORKFLOW_SCRIPT_PREFIX)} + body + ${JSON.stringify(WORKFLOW_SCRIPT_SUFFIX)}, { filename: "workflow.js" }).runInContext(context)(internalAgent, internalWithWorktree, internalShell))
   .then(async value => { await Promise.all(inflight); send({ type: "result", value: value === undefined ? null : value }); })
   .catch(error => send({ type: "error", error: workerError(error) }))
   .finally(() => clearInterval(heartbeat));

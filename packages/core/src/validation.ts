@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import * as acorn from "acorn";
-import { analyze } from "eslint-scope";
+import { analyze, type Scope } from "eslint-scope";
 import { Script } from "node:vm";
 import type { CheckpointInput, JsonSchema, JsonValue, PreflightCapabilities, PreflightResult, ShellOptions, StaticWorkflowCall, StaticWorkflowExecution, StaticWorkflowScope, ValidatedWorkflowLaunch, WorkflowCallKind, WorkflowErrorCode, WorkflowMetadata, WorkflowValidationContext, WorkflowValidationParameters } from "./types.js";
 import type { WorkflowRegistryApi } from "./registry.js";
@@ -186,6 +186,8 @@ const INTERNAL_AGENT_NAME = "__pi_extensible_workflows_agent";
 const INTERNAL_WORKTREE_NAME = "__pi_extensible_workflows_withWorktree";
 const INTERNAL_SHELL_NAME = "__pi_extensible_workflows_shell";
 const RESERVED_IDENTIFIERS = [[INTERNAL_AGENT_NAME, "agent"], [INTERNAL_WORKTREE_NAME, "withWorktree"], [INTERNAL_SHELL_NAME, "shell"]] as const;
+export const WORKFLOW_SCRIPT_PREFIX = `(async(${RESERVED_IDENTIFIERS.map(([name]) => name).join(",")})=>{`;
+export const WORKFLOW_SCRIPT_SUFFIX = "\n})";
 /** Workflow source must not mention the identifiers instrumentation rewrites primitive calls into. */
 function assertNoReservedIdentifiers(program: acorn.Program): void {
   for (const [name, primitive] of RESERVED_IDENTIFIERS) if (hasIdentifier(program, name)) fail("INVALID_METADATA", `${name} is reserved for workflow ${primitive} instrumentation`);
@@ -223,15 +225,55 @@ export const DISABLED_WORKFLOW_GLOBALS = ["Date", "eval", "Function", "WebAssemb
 const workflowGlobals = new Set([...WORKFLOW_CALL_KINDS, ...DISABLED_WORKFLOW_GLOBALS, "prompt", "log", "tools", "evidence", "args"]);
 const vmGlobals = new Script("globalThis").runInNewContext() as object;
 
+// eslint-scope records only the lexical binding. In sloppy code a plain block function can
+// also declare a function-wide var binding (Annex B), unless a lexical binding is in the way.
+function resolveSloppyBlockFunctions(scopes: readonly Scope[], free: Set<object>): void {
+  const hoisted = new Map<Scope, Set<string>>();
+  for (const scope of scopes) {
+    if (scope.isStrict || (scope.type !== "block" && scope.type !== "switch")) continue;
+    const owner = scope.variableScope;
+    for (const { name, defs } of scope.variables) {
+      if (!defs.some(({ type, node }) => type === "FunctionName" && node.type === "FunctionDeclaration" && !node.async && !node.generator)) continue;
+      for (let outer = scope.upper; outer; outer = outer.upper) {
+        if (outer.set.get(name)?.defs.some((def) => def.type === "ClassName" || def.type === "Variable" && def.parent.kind !== "var" ||
+          def.type === "FunctionName" && outer !== owner || def.type === "CatchClause" && def.node.param?.type !== "Identifier")) break;
+        if (outer !== owner) continue;
+        let names = hoisted.get(owner);
+        if (!names) hoisted.set(owner, names = new Set());
+        names.add(name);
+        break;
+      }
+    }
+  }
+  for (const [owner, names] of hoisted) {
+    const fn = owner.block;
+    if (fn.type !== "ArrowFunctionExpression" && fn.type !== "FunctionDeclaration" && fn.type !== "FunctionExpression") continue;
+    for (const { identifier } of owner.through) {
+      // References in default parameters cannot see declarations from the function body.
+      if ((identifier.range?.[0] ?? 0) >= (fn.body.range?.[0] ?? 0) && names.has(identifier.name)) free.delete(identifier);
+    }
+  }
+}
+
 /** Find references to unavailable globals, or names outside the standard sandbox for a legacy save with no inventory. */
 export function scriptWorkflowFunctionReferences(script: string, names?: readonly string[]): readonly string[] {
-  const program = parseWorkflow(script);
-  const scope = analyze(program as unknown as Parameters<typeof analyze>[0], { ecmaVersion: 2026, sourceType: "module", ignoreEval: true });
+  const program = acorn.parse(WORKFLOW_SCRIPT_PREFIX + workflowBody(script) + WORKFLOW_SCRIPT_SUFFIX, { ecmaVersion: "latest", sourceType: "script", ranges: true });
+  const scope = analyze(program as unknown as Parameters<typeof analyze>[0], { ecmaVersion: 2026, sourceType: "script", ignoreEval: true });
   const free = new Set<object>(scope.globalScope?.through.map(({ identifier }) => identifier));
+  resolveSloppyBlockFunctions(scope.scopes, free);
   const candidates = names && new Set(names);
+  const implicit = candidates ? undefined : scope.globalScope?.implicit.set;
   const referenced = new Set<string>();
-  const record = (name: string) => {
-    if (candidates ? candidates.has(name) : !workflowGlobals.has(name) && !Reflect.has(vmGlobals, name)) referenced.add(name);
+  const record = (name: string, at: number) => {
+    if (candidates ? !candidates.has(name) : workflowGlobals.has(name) || Reflect.has(vmGlobals, name)) return;
+    // In a legacy save, a sloppy write can create a global. Don't use a later write as
+    // evidence that an earlier read was independent of an extension.
+    if (implicit?.get(name)?.defs.some((def) => {
+      if (def.type !== "ImplicitGlobalVariable" || !free.has(def.name)) return false;
+      const initializer = def.node.type === "AssignmentExpression" ? def.node : def.node.right;
+      return def.name.range?.[0] === at || (initializer.range?.[1] ?? Infinity) <= at;
+    })) return;
+    referenced.add(name);
   };
   const visit = (node: acorn.AnyNode, globalThisScope: boolean, parent?: acorn.AnyNode, grandparent?: acorn.AnyNode): void => {
     const reference = node.type === "Identifier" && free.has(node);
@@ -239,10 +281,10 @@ export function scriptWorkflowFunctionReferences(script: string, names?: readonl
       if (parent?.type === "MemberExpression" && parent.object === node) {
         const name = !parent.computed && parent.property.type === "Identifier" ? parent.property.name : literalString(parent.property);
         if (name !== undefined) {
-          if (grandparent?.type !== "UnaryExpression" || grandparent.operator !== "typeof") record(name);
+          if (grandparent?.type !== "UnaryExpression" || grandparent.operator !== "typeof") record(name, parent.start);
         } else for (const candidate of names ?? []) referenced.add(candidate);
       } else for (const candidate of names ?? []) referenced.add(candidate);
-    } else if (reference && (parent?.type !== "UnaryExpression" || parent.operator !== "typeof")) record(node.name);
+    } else if (reference && (parent?.type !== "UnaryExpression" || parent.operator !== "typeof")) record(node.name, node.start);
     const ownThis = node.type === "FunctionDeclaration" || node.type === "FunctionExpression" || node.type === "StaticBlock";
     for (const child of astChildren(node)) visit(child, globalThisScope && !ownThis && !(node.type === "PropertyDefinition" && node.value === child), node, parent);
   };

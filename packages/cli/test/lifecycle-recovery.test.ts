@@ -132,7 +132,18 @@ void test("legacy resume and retry do not acquire project access from current ap
     // These are pre-upgrade snapshots: neither project trust nor the function inventory was recorded.
     for (const needsProject of [true, false]) {
       const useFunction = action === "resume" ? "projectOnly" : 'globalThis["projectOnly"]';
-      const script = needsProject ? `await shell("touch recovery-started"); const finish = ${useFunction}; return await finish({});` : 'return typeof projectOnly;';
+      const script = needsProject ? `
+        function local() {
+          { function projectOnly() { return false; } }
+          projectOnly = () => true;
+          return projectOnly();
+        }
+        local();
+        await shell("touch recovery-started");
+        const finish = ${useFunction};
+        projectOnly = local;
+        return await finish({});
+      ` : 'return typeof projectOnly;';
       const id = randomUUID();
       await new RunStore(paths.cwd, sessionId, id, paths.root).create({ id, workflowName: "legacy", cwd: paths.cwd, sessionId, state, agents: [], agentSessions: [] }, createLaunchSnapshot({ script, args: null, metadata: { name: "legacy" }, launchMode: "foreground", settings: DEFAULT_SETTINGS, models: ["openai/gpt"], tools: [], agentConfigurations: {}, schemas: [] }));
       if (needsProject) {
@@ -158,6 +169,27 @@ void test("legacy resume and retry do not acquire project access from current ap
     }
   }
 });
+
+for (const [binding, script] of [
+  ["an implicit global", "total = 41; return total + 1;"],
+  ["a block function", "{ function answer() { return 42; } } return answer();"],
+] as const) {
+  for (const action of ["resume", "retry"] as const) {
+    void test(`${action} a legacy run using ${binding}`, async (t) => {
+      const paths = fixture();
+      t.after(() => { rmSync(paths.root, { recursive: true, force: true }); });
+      const id = randomUUID();
+      const sessionId = SessionManager.inMemory(paths.cwd).getSessionId();
+      const state = action === "resume" ? "interrupted" : "failed";
+      await new RunStore(paths.cwd, sessionId, id, paths.root).create({ id, workflowName: "legacy", cwd: paths.cwd, sessionId, state, agents: [], agentSessions: [] }, createLaunchSnapshot({ script, args: null, metadata: { name: "legacy" }, launchMode: "foreground", settings: DEFAULT_SETTINGS, models: ["openai/gpt"], tools: [], agentConfigurations: {}, schemas: [] }));
+      const result = await startCli(paths, [action, id]).done;
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(result.stdout, "42\n");
+      if (action === "resume") assert.equal(printedRunId(result.stderr), id);
+      else assert.notEqual(printedRunId(result.stderr), id);
+    });
+  }
+}
 
 for (const action of ["resume", "retry"] as const) {
   void test(`${action} checks required functions without requiring unused extensions`, async (t) => {
