@@ -1118,7 +1118,9 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
     if (!legacy && !unavailable?.length) return;
     const references = scriptWorkflowFunctionReferences(snapshot.script, unavailable);
     if (!references) fail("RESUME_INCOMPATIBLE", "Cannot verify workflow function dependencies: this older run has no function inventory and accesses the sandbox globals indirectly. Use explicit function references and launch a new run.");
-    const required = new Set(references.filter((name) => !Object.hasOwn(globals, name)));
+    const unresolved = references.filter((name) => !Object.hasOwn(globals, name));
+    // Without an inventory, an unresolved script reference alone does not establish a missing extension function.
+    const required = new Set(legacy ? [] : unresolved);
     // Host functions can invoke other functions that the script never names. Check known invocations as well.
     const summary = await store.loadSummary();
     for (const path of [...summary.replayablePaths, ...summary.incompletePaths]) {
@@ -1132,6 +1134,7 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
         : "Restore the original extensions and their project approval if needed.";
       fail("RESUME_INCOMPATIBLE", `Required workflow functions are unavailable: ${[...required].join(", ")}. ${guidance}`);
     }
+    if (legacy && unresolved.length) fail("RESUME_INCOMPATIBLE", `Cannot verify workflow function dependencies: this older run has no function inventory. Recovery could not verify initialization or availability for: ${unresolved.join(", ")}. Check how the saved script defines or obtains these names.`);
   };
   const resumeLaunchPrologue = async (input: {
     snapshot: Readonly<LaunchSnapshot>;
