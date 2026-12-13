@@ -6,7 +6,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { createLaunchSnapshot, DEFAULT_SETTINGS, RunStore } from "pi-extensible-workflows";
-import { fixture, startCli } from "./workflow-cli-fixture.js";
+import { fixture, printedRunId, startCli } from "./workflow-cli-fixture.js";
 
 void test("legacy resume and retry do not acquire project access from current approval", async (t) => {
   const paths = fixture();
@@ -68,6 +68,43 @@ void test("legacy resume and retry do not acquire project access from current ap
   }
 });
 
+void test("restoring an original global extension lets both legacy runs recover", async (t) => {
+  const paths = fixture();
+  t.after(() => { rmSync(paths.root, { recursive: true, force: true }); });
+  const sessionId = SessionManager.inMemory(paths.cwd).getSessionId();
+  const script = 'await shell("touch recovery-started"); return await originalAnswer({});';
+  const runs = [["resume", "interrupted", randomUUID()], ["retry", "failed", randomUUID()]] as const;
+  for (const [action, state, id] of runs) {
+    await new RunStore(paths.cwd, sessionId, id, paths.root).create({ id, workflowName: "legacy", cwd: paths.cwd, sessionId, state, agents: [], agentSessions: [] }, createLaunchSnapshot({ script, args: null, metadata: { name: "legacy" }, launchMode: "foreground", settings: DEFAULT_SETTINGS, models: ["openai/gpt"], tools: [], agentConfigurations: {}, schemas: [] }));
+    const refused = await startCli(paths, [action, id]).done;
+    assert.equal(refused.code, 1, refused.stderr);
+    assert.match(refused.stderr, /could not verify initialization or availability for: originalAnswer/i);
+    assert.match(refused.stderr, /if the original run used non-project extensions.*restore.*try again/i);
+    assert.doesNotMatch(refused.stderr, /required workflow functions are unavailable|project access|Run ID:/i);
+  }
+  assert.equal(existsSync(join(paths.cwd, "recovery-started")), false);
+  const inspection = await startCli(paths, ["inspect", sessionId, "--summary"]).done;
+  assert.equal(inspection.code, 0, inspection.stderr);
+  assert.deepEqual(inspection.stdout.trim().split("\n").map((line) => line.split(" ").slice(0, 4).join(" ")).sort(), runs.map(([, state, id]) => `${sessionId} ${id} legacy ${state}`).sort());
+
+  const extension = fileURLToPath(new URL("../../../core/dist/src/index.js", import.meta.url));
+  const entry = join(paths.agentDir, "original-answer.mjs");
+  writeFileSync(entry, `
+    import { registerWorkflowExtension } from ${JSON.stringify(extension)};
+    export default function () { registerWorkflowExtension({ version: "1.0.0", headline: "Original answer", source: import.meta.url, functions: {
+      originalAnswer: { description: "Return the answer", input: {type: "object"}, output: {type: "number"}, run: () => 42 },
+    }}); }
+  `);
+  writeFileSync(join(paths.agentDir, "settings.json"), JSON.stringify({ extensions: [entry] }));
+  for (const [action, , id] of runs) {
+    const recovered = await startCli(paths, [action, id]).done;
+    assert.equal(recovered.code, 0, recovered.stderr);
+    assert.equal(recovered.stdout, "42\n");
+    if (action === "resume") assert.equal(printedRunId(recovered.stderr), id);
+    else assert.notEqual(printedRunId(recovered.stderr), id);
+  }
+});
+
 for (const [binding, script] of [
   ["a sequence assignment", "total = 41, other = 1; return total + 1;"],
   ["initialization after an await", 'await shell("true"); await 1; total = 41; return total + 1;'],
@@ -91,8 +128,9 @@ for (const [binding, script] of [
         const result = await startCli(paths, [action, id]).done;
         assert.equal(result.code, 1, result.stderr);
         assert.match(result.stderr, /could not verify initialization or availability for: total/i);
-        assert.match(result.stderr, /launch a new run/i);
-        assert.doesNotMatch(result.stderr, /required workflow functions are unavailable|restore .*extensions|project access/i);
+        assert.match(result.stderr, /if the original run used non-project extensions.*restore.*try again/i);
+        assert.match(result.stderr, /if recovery is still refused, launch a new run/i);
+        assert.doesNotMatch(result.stderr, /required workflow functions are unavailable|project access/i);
         assert.doesNotMatch(result.stderr, /Run ID:/);
       });
     }
