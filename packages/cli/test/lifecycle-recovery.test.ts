@@ -130,16 +130,25 @@ void test("legacy resume and retry do not acquire project access from current ap
   for (const action of ["resume", "retry"] as const) {
     const state = action === "resume" ? "interrupted" : "failed";
     // These are pre-upgrade snapshots: neither project trust nor the function inventory was recorded.
-    for (const script of ["return await projectOnly({});", 'return typeof projectOnly;']) {
+    for (const needsProject of [true, false]) {
+      const useFunction = action === "resume" ? "projectOnly" : 'globalThis["projectOnly"]';
+      const script = needsProject ? `await shell("touch recovery-started"); const finish = ${useFunction}; return await finish({});` : 'return typeof projectOnly;';
       const id = randomUUID();
       await new RunStore(paths.cwd, sessionId, id, paths.root).create({ id, workflowName: "legacy", cwd: paths.cwd, sessionId, state, agents: [], agentSessions: [] }, createLaunchSnapshot({ script, args: null, metadata: { name: "legacy" }, launchMode: "foreground", settings: DEFAULT_SETTINGS, models: ["openai/gpt"], tools: [], agentConfigurations: {}, schemas: [] }));
-      if (script.includes("await")) {
+      if (needsProject) {
         const blocked = await startCli(paths, [action, id, "--approve"]).done;
         assert.equal(blocked.code, 1, blocked.stderr);
         assert.match(blocked.stderr, /original.*project.*not recorded.*without --approve.*new run/i);
         assert.doesNotMatch(blocked.stderr, /Run ID:/);
-        const inspected = await startCli(paths, ["inspect", "--summary"]).done;
-        assert.match(inspected.stdout, new RegExp(`${id} legacy ${state}`));
+        const before = await startCli(paths, ["inspect", "--summary"]).done;
+        assert.match(before.stdout, new RegExp(`${id} legacy ${state}`));
+        const missing = await startCli(paths, [action, id]).done;
+        const after = await startCli(paths, ["inspect", "--summary"]).done;
+        assert.equal(existsSync(join(paths.cwd, "recovery-started")), false, missing.stderr);
+        assert.equal(missing.code, 1, missing.stderr);
+        assert.match(missing.stderr, /Required workflow functions are unavailable: projectOnly.*original.*approval.*not recorded.*new run/i);
+        assert.doesNotMatch(missing.stderr, /Run ID:/);
+        assert.equal(after.stdout, before.stdout);
       } else {
         const recovered = await startCli(paths, [action, id]).done;
         assert.equal(recovered.code, 0, recovered.stderr);
@@ -178,7 +187,11 @@ for (const action of ["resume", "retry"] as const) {
     writeFileSync(join(paths.cwd, "workflow.js"), `
       await shell(${JSON.stringify(shell)}, { timeoutMs: 12000 });
       const finish = ${action === "resume" ? "finishRun" : 'globalThis["finishRun"]'};
-      return { unusedFn: await finish({}), added: typeof addedFn };
+      const local = (({ unusedFn }) => {
+        const globalThis = { unusedFn };
+        return globalThis.unusedFn;
+      })({ unusedFn: 42 });
+      return { required: await finish({}), local, added: typeof addedFn };
     `);
     const first = startCli(paths, ["run", "--script", "workflow.js"]);
     t.after(() => { first.child.kill("SIGKILL"); });
@@ -198,7 +211,7 @@ for (const action of ["resume", "retry"] as const) {
     configure(required, added);
     const recovered = await startCli(paths, [action, id]).done;
     assert.equal(recovered.code, 0, recovered.stderr);
-    assert.deepEqual(JSON.parse(recovered.stdout), { unusedFn: true, added: "undefined" });
+    assert.deepEqual(JSON.parse(recovered.stdout), { required: true, local: 42, added: "undefined" });
     if (action === "resume") assert.equal(printedRunId(recovered.stderr), id);
     else assert.notEqual(printedRunId(recovered.stderr), id);
   });

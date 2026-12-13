@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import * as acorn from "acorn";
+import { analyze } from "eslint-scope";
 import { Script } from "node:vm";
 import type { CheckpointInput, JsonSchema, JsonValue, PreflightCapabilities, PreflightResult, ShellOptions, StaticWorkflowCall, StaticWorkflowExecution, StaticWorkflowScope, ValidatedWorkflowLaunch, WorkflowCallKind, WorkflowErrorCode, WorkflowMetadata, WorkflowValidationContext, WorkflowValidationParameters } from "./types.js";
 import type { WorkflowRegistryApi } from "./registry.js";
@@ -42,7 +43,7 @@ function parseWorkflow(script: string): acorn.Program {
   const body = workflowBody(script);
   try {
     new Script(`(async()=>{${body}\n})`);
-    return acorn.parse(body, { ecmaVersion: "latest", sourceType: "module", allowReturnOutsideFunction: true });
+    return acorn.parse(body, { ecmaVersion: "latest", sourceType: "module", allowReturnOutsideFunction: true, ranges: true });
   } catch (error) { fail("INVALID_SYNTAX", `Invalid workflow syntax: ${errorText(error)}`); }
 }
 
@@ -218,21 +219,35 @@ export function scriptToolReferences(script: string): string[] | undefined {
   return opaque(parseWorkflow(body)) ? undefined : [...names];
 }
 
-/** Find references to candidate globals without executing the workflow. Opaque global access may need any of them. */
-export function scriptWorkflowFunctionReferences(script: string, names: readonly string[]): readonly string[] {
-  const candidates = new Set(names);
+export const DISABLED_WORKFLOW_GLOBALS = ["Date", "eval", "Function", "WebAssembly", "process", "require", "module", "exports", "console", "fetch", "XMLHttpRequest", "WebSocket", "performance", "crypto", "setTimeout", "setInterval", "setImmediate", "queueMicrotask", "Intl", "SharedArrayBuffer", "Atomics"] as const;
+const workflowGlobals = new Set([...WORKFLOW_CALL_KINDS, ...DISABLED_WORKFLOW_GLOBALS, "prompt", "log", "tools", "evidence", "args"]);
+const vmGlobals = new Script("globalThis").runInNewContext() as object;
+
+/** Find references to unavailable globals, or names outside the standard sandbox for a legacy save with no inventory. */
+export function scriptWorkflowFunctionReferences(script: string, names?: readonly string[]): readonly string[] {
+  const program = parseWorkflow(script);
+  const scope = analyze(program as unknown as Parameters<typeof analyze>[0], { ecmaVersion: 2026, sourceType: "module", ignoreEval: true });
+  const free = new Set<object>(scope.globalScope?.through.map(({ identifier }) => identifier));
+  const candidates = names && new Set(names);
   const referenced = new Set<string>();
-  const visit = (node: acorn.AnyNode, parent?: acorn.AnyNode): boolean => {
-    if (node.type === "Identifier" && (parent?.type === "MemberExpression" && parent.property === node && !parent.computed || parent?.type === "Property" && parent.key === node && !parent.computed && !parent.shorthand)) return false;
-    if (node.type === "ThisExpression" || node.type === "Identifier" && node.name === "globalThis") {
-      if (parent?.type !== "MemberExpression" || parent.object !== node) return true;
-      const name = !parent.computed && parent.property.type === "Identifier" ? parent.property.name : literalString(parent.property);
-      if (name === undefined) return true;
-      if (candidates.has(name)) referenced.add(name);
-    } else if (node.type === "Identifier" && candidates.has(node.name)) referenced.add(node.name);
-    return astChildren(node).some((child) => visit(child, node));
+  const record = (name: string) => {
+    if (candidates ? candidates.has(name) : !workflowGlobals.has(name) && !Reflect.has(vmGlobals, name)) referenced.add(name);
   };
-  return visit(parseWorkflow(script)) ? names : [...referenced];
+  const visit = (node: acorn.AnyNode, globalThisScope: boolean, parent?: acorn.AnyNode, grandparent?: acorn.AnyNode): void => {
+    const reference = node.type === "Identifier" && free.has(node);
+    if (node.type === "ThisExpression" && globalThisScope || reference && node.name === "globalThis") {
+      if (parent?.type === "MemberExpression" && parent.object === node) {
+        const name = !parent.computed && parent.property.type === "Identifier" ? parent.property.name : literalString(parent.property);
+        if (name !== undefined) {
+          if (grandparent?.type !== "UnaryExpression" || grandparent.operator !== "typeof") record(name);
+        } else for (const candidate of names ?? []) referenced.add(candidate);
+      } else for (const candidate of names ?? []) referenced.add(candidate);
+    } else if (reference && (parent?.type !== "UnaryExpression" || parent.operator !== "typeof")) record(node.name);
+    const ownThis = node.type === "FunctionDeclaration" || node.type === "FunctionExpression" || node.type === "StaticBlock";
+    for (const child of astChildren(node)) visit(child, globalThisScope && !ownThis && !(node.type === "PropertyDefinition" && node.value === child), node, parent);
+  };
+  visit(program, true);
+  return [...referenced];
 }
 
 export function instrumentWorkflow(script: string): string {

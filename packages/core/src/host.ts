@@ -1110,17 +1110,26 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
   const activeSnapshotTools = (tools: readonly string[], active: ReadonlySet<string> | "session") => active === "session"
     ? new Set(tools.filter((tool) => reachableTools(pi).includes(tool) && tool !== "workflow_catalog"))
     : new Set(tools.filter((tool) => active.has(tool) || tool === "workflow_catalog"));
-  const validateRecoveryCapabilities = async (store: RunStore, snapshot: Readonly<LaunchSnapshot>, trustedProject: boolean): Promise<void> => {
+  const validateRecoveryCapabilities = async (store: RunStore, snapshot: Readonly<LaunchSnapshot>, trustedProject: boolean, headless: boolean | undefined): Promise<void> => {
     if (snapshot.projectTrusted === false && trustedProject) fail("RESUME_INCOMPATIBLE", "The original run did not allow project resources. Recover without project approval.");
     const globals = registry.globals();
     const unavailable = snapshot.workflowFunctions?.filter((name) => !Object.hasOwn(globals, name));
-    if (!unavailable?.length) return;
-    const required = new Set(scriptWorkflowFunctionReferences(snapshot.script, unavailable));
+    const legacy = headless && unavailable === undefined;
+    if (!legacy && !unavailable?.length) return;
+    const required = new Set(scriptWorkflowFunctionReferences(snapshot.script, unavailable).filter((name) => !Object.hasOwn(globals, name)));
     // Host functions can invoke other functions that the script never names. Check known invocations as well.
     const summary = await store.loadSummary();
-    const seen = new Set([...summary.replayablePaths, ...summary.incompletePaths].filter((path) => path.startsWith("function/")).map((path) => path.split("/").at(-2)));
-    for (const name of unavailable) if (seen.has(operationPath(name))) required.add(name);
-    if (required.size) fail("RESUME_INCOMPATIBLE", `Required workflow functions are unavailable: ${[...required].join(", ")}. Restore the original extensions and their project approval if needed.`);
+    for (const path of [...summary.replayablePaths, ...summary.incompletePaths]) {
+      if (!path.startsWith("function/")) continue;
+      const name = decodeURIComponent(path.split("/").at(-2) ?? "");
+      if (name && (legacy ? !Object.hasOwn(globals, name) : unavailable?.includes(name))) required.add(name);
+    }
+    if (required.size) {
+      const guidance = legacy && snapshot.projectTrusted === undefined
+        ? "The original project approval was not recorded, so project resources stay unavailable: restore the original non-project extensions, or launch a new run if it needs project access."
+        : "Restore the original extensions and their project approval if needed.";
+      fail("RESUME_INCOMPATIBLE", `Required workflow functions are unavailable: ${[...required].join(", ")}. ${guidance}`);
+    }
   };
   const resumeLaunchPrologue = async (input: {
     snapshot: Readonly<LaunchSnapshot>;
