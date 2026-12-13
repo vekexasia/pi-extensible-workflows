@@ -878,7 +878,7 @@ void test("keeps the five workflow controls behind a private local registration 
   assert.ok(extensionStart >= 0 && factoryStart > extensionStart);
   assert.doesNotMatch(source, /export\s+(?:const|function)\s+registerControlTool/);
   assert.match(source, /const registerControlTool\s*=\s*<P extends TSchema>\s*\(/);
-  assert.match(source, /run:\s*\(params: Static<P>, signal: AbortSignal, ctx: unknown\)/);
+  assert.match(source, /run:\s*\(params: Static<P>, signal: AbortSignal, ctx: unknown, onUpdate\?: WorkflowRunRecord\["update"\]\)/);
 
   const controlMatches = [...source.matchAll(/\bregisterControlTool\s*\(\s*["']([^"']+)["']/g)];
   const controlCalls = controlMatches.map((match) => match[1]);
@@ -887,7 +887,7 @@ void test("keeps the five workflow controls behind a private local registration 
   const firstControlCall = controlMatches[0]?.index ?? -1;
   assert.ok(firstControlCall > factoryStart);
   const factory = source.slice(factoryStart, firstControlCall);
-  assert.match(factory, /const result = await run\(params, signal, ctx\)/);
+  assert.match(factory, /const result = await run\(params, signal, ctx, onUpdate\)/);
   assert.match(factory, /return \{ content: \[\{ type: "text" as const, text: result\.text \}\], details: result\.details, structuredContent: result\.structured as JsonValue \}/);
   assert.match(factory, /throw mainAgentError\(error\)/);
   assert.match(factory, /styledTextBlock\(workflowControlCall\(name, args, theme\)\)/);

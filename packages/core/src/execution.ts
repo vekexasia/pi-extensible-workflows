@@ -8,7 +8,7 @@ import type { AgentAttempt } from "./agent-execution.js";
 import type { AgentIdentity, AgentAttemptSummary, FunctionIdentity, JsonValue, ShellIdentity, ShellOptions, ShellResult, ToolIdentity, WorkflowAgentSessionReference, WorkflowBridge, WorkflowErrorCode, WorkflowExecution, WorkflowFunctionContext } from "./types.js";
 import { WorkflowError, sumAccounting, zeroAccounting } from "./types.js";
 import { asWorkflowError, errorText, fail, isWorkflowAuthored, isWorkflowErrorCode, jsonDigest, jsonValue, markWorkflowAuthored, object, positiveInteger } from "./utils.js";
-import { instrumentWorkflow, validateAgentOptions, validateShellCommand, validateShellOptions } from "./validation.js";
+import { DISABLED_WORKFLOW_GLOBALS, WORKFLOW_SCRIPT_PREFIX, WORKFLOW_SCRIPT_SUFFIX, instrumentWorkflow, validateAgentOptions, validateShellCommand, validateShellOptions } from "./validation.js";
 
 export const RPC_LIMIT_BYTES = 10 * 1024 * 1024;
 type WorkerErrorShape = { code?: string; message: string; authored?: boolean; failedAt?: string };
@@ -86,6 +86,8 @@ const { AsyncLocalStorage } = require("node:async_hooks");
 const vm = require("node:vm");
 const LIMIT = parseInt(process.argv[2], 10);
 const config = JSON.parse(require("node:fs").readFileSync(process.argv[3], "utf8"));
+// The session owner handles terminal SIGINT and decides when to cancel the worker.
+process.on("SIGINT", () => {});
 for (const key of ["getBuiltinModule","binding","_linkedBinding","dlopen","kill","abort","exit","reallyExit","_kill","umask","chdir","setuid","setgid","seteuid","setegid","setgroups","initgroups"]) {
   if (key in process) process[key] = undefined;
 }
@@ -388,10 +390,10 @@ const evidence = (...values) => {
 const safeMath = Object.fromEntries(Object.getOwnPropertyNames(Math).filter(name => name !== "random").map(name => [name, Math[name]]));
 const sandbox = { agent, shell, withWorktree: rejectWorktree, prompt, checkpoint, parallel, pipeline, phase, log, tools, evidence, args: config.args, Promise, JSON, Math: Object.freeze(safeMath) };
 for (const [name, fn] of Object.entries(functions)) Object.defineProperty(sandbox, name, { value: fn, writable: false, configurable: false });
-for (const name of ["Date","eval","Function","WebAssembly","process","require","module","exports","console","fetch","XMLHttpRequest","WebSocket","performance","crypto","setTimeout","setInterval","setImmediate","queueMicrotask","Intl","SharedArrayBuffer","Atomics"]) sandbox[name] = undefined;
+for (const name of ${JSON.stringify(DISABLED_WORKFLOW_GLOBALS)}) sandbox[name] = undefined;
 const context = vm.createContext(sandbox, { codeGeneration: { strings: false, wasm: false } });
 const body = config.script;
-Promise.resolve().then(() => new vm.Script("(async(__pi_extensible_workflows_agent,__pi_extensible_workflows_withWorktree,__pi_extensible_workflows_shell)=>{" + body + "\n})", { filename: "workflow.js" }).runInContext(context)(internalAgent, internalWithWorktree, internalShell))
+Promise.resolve().then(() => new vm.Script(${JSON.stringify(WORKFLOW_SCRIPT_PREFIX)} + body + ${JSON.stringify(WORKFLOW_SCRIPT_SUFFIX)}, { filename: "workflow.js" }).runInContext(context)(internalAgent, internalWithWorktree, internalShell))
   .then(async value => { await Promise.all(inflight); send({ type: "result", value: value === undefined ? null : value }); })
   .catch(error => send({ type: "error", error: workerError(error) }))
   .finally(() => clearInterval(heartbeat));
@@ -460,8 +462,7 @@ export function readShellResult(value: unknown): ShellResult {
 export function agentWorktree(identity: AgentIdentity): { worktreeOwner?: string } {
   return identity.worktreeOwner ? { worktreeOwner: identity.worktreeOwner } : {};
 }
-function shellProcessKill(child: ChildProcess): void {
-  let forceKill: ReturnType<typeof setTimeout> | undefined;
+function shellProcessKill(child: ChildProcess): Promise<void> {
   const killProcessTree = (signal: "SIGTERM" | "SIGKILL") => {
     try {
       if (child.pid && process.platform !== "win32") process.kill(-child.pid, signal);
@@ -473,18 +474,30 @@ function shellProcessKill(child: ChildProcess): void {
       try { child.kill(signal); } catch { /* The process may already have exited. */ }
     }
   };
-  child.once("close", () => { if (forceKill) clearTimeout(forceKill); });
-  killProcessTree("SIGTERM");
-  forceKill = setTimeout(() => { forceKill = undefined; killProcessTree("SIGKILL"); }, 1000);
-  forceKill.unref();
+  return new Promise((resolve) => {
+    const onClose = () => {
+      if (child.pid && process.platform !== "win32") {
+        // The shell can exit before another member of its group has honored SIGTERM.
+        try { process.kill(-child.pid, 0); return; } catch { /* The group is gone. */ }
+      }
+      clearTimeout(forceKill);
+      resolve();
+    };
+    const forceKill = setTimeout(() => { child.off("close", onClose); killProcessTree("SIGKILL"); resolve(); }, 1000);
+    child.once("close", onClose);
+    killProcessTree("SIGTERM");
+    // Descendants outside the owned group may still hold the write ends. They cannot delay teardown.
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+  });
 }
 export function executeShellCommand(command: string, options: ShellOptions, signal: AbortSignal, cwd = process.cwd()): Promise<ShellResult> {
   return new Promise((resolve, reject) => {
+    if (signal.aborted) { reject(new WorkflowError("CANCELLED", "Workflow cancelled")); return; }
     let child: ChildProcess;
     try { child = spawn(command, { shell: true, cwd, env: { ...process.env, ...(options.env ?? {}) }, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] }); }
     catch (error) { reject(new WorkflowError("SHELL_FAILED", errorText(error))); return; }
     let settled = false;
-    let timedOut = false;
     let outputBytes = 0;
     let timeout: ReturnType<typeof setTimeout> | undefined;
     const stdoutDecoder = new StringDecoder("utf8");
@@ -499,8 +512,7 @@ export function executeShellCommand(command: string, options: ShellOptions, sign
       if (settled) return;
       settled = true;
       cleanup();
-      shellProcessKill(child);
-      reject(error);
+      void shellProcessKill(child).then(() => { reject(error); });
     };
     const onAbort = () => { failShell(new WorkflowError("CANCELLED", "Workflow cancelled")); };
     const capture = (target: "stdout" | "stderr", chunk: Buffer) => {
@@ -518,20 +530,17 @@ export function executeShellCommand(command: string, options: ShellOptions, sign
       cleanup();
       stdout += stdoutDecoder.end();
       stderr += stderrDecoder.end();
-      if (signal.aborted) { reject(new WorkflowError("CANCELLED", "Workflow cancelled")); return; }
-      if (timedOut) { reject(new WorkflowError("SHELL_FAILED", `Shell command timed out after ${String(options.timeoutMs)}ms`)); return; }
       const result = { exitCode: exitCode === null ? null : exitCode, stdout, stderr };
       try { encodedRpcResult(Number.MAX_SAFE_INTEGER, result); } catch (error) { reject(error instanceof WorkflowError ? error : new WorkflowError("RPC_LIMIT_EXCEEDED", errorText(error))); return; }
       resolve(result);
     });
-    if (signal.aborted) { onAbort(); return; }
     signal.addEventListener("abort", onAbort, { once: true });
-    if (options.timeoutMs !== undefined) timeout = setTimeout(() => { timedOut = true; shellProcessKill(child); }, options.timeoutMs);
+    if (options.timeoutMs !== undefined) timeout = setTimeout(() => { failShell(new WorkflowError("SHELL_FAILED", `Shell command timed out after ${String(options.timeoutMs)}ms`)); }, options.timeoutMs);
   });
 }
 /** The wire shape of a host-side failure: the code, the message, and the authored flag that tells the worker whether the text is safe to surface verbatim. */
 function workerErrorShape(typed: WorkflowError): WorkerErrorShape {
-  return { code: typed.code, message: typed.message, ...(isWorkflowAuthored(typed) ? { authored: true } : {}) };
+  return { code: typed.code, message: typed.message, ...(isWorkflowAuthored(typed) ? { authored: true } : {}), ...("failedAt" in typed && typeof typed.failedAt === "string" ? { failedAt: typed.failedAt } : {}) };
 }
 function workflowErrorFromWorker(error: WorkerErrorShape): WorkflowError {
   const code = isWorkflowErrorCode(error.code) ? error.code : "INTERNAL_ERROR";
@@ -680,8 +689,9 @@ export function runWorkflow(script: string, args: JsonValue = null, bridge: Work
           value = branded({ name, ok: true, value: result ?? null });
         } catch (error) {
           const typed = asWorkflowError(error);
-          if (!OUTCOME_ERRORS.has(typed.code)) throw typed;
-          value = branded({ name, ok: false, failedAt: name, error: workerErrorShape(typed) });
+          const failedAt = expectedPath;
+          if (!OUTCOME_ERRORS.has(typed.code)) throw Object.assign(typed, { failedAt });
+          value = branded({ name, ok: false, failedAt, error: workerErrorShape(typed) });
         }
       } else if (method === "tool") {
         if (typeof values[0] !== "string" || !object(values[1])) fail("INTERNAL_ERROR", "tool requires an identifier and object arguments");
@@ -709,10 +719,10 @@ export function runWorkflow(script: string, args: JsonValue = null, bridge: Work
         value = stored as unknown as JsonValue;
       } else fail("INTERNAL_ERROR", `Unknown worker RPC method: ${method}`);
       encoded(value);
-      child.send(encodedRpcResult(id, value));
+      if (!settled) child.send(encodedRpcResult(id, value));
     } catch (error) {
       const typed = asWorkflowError(error);
-      child.send(encoded({ type: "rpcResult", id, ok: false, error: workerErrorShape(typed) }));
+      if (!settled) child.send(encoded({ type: "rpcResult", id, ok: false, error: workerErrorShape(typed) }));
     }
   }
   function cancel() {

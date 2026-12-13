@@ -29,8 +29,8 @@ function summaryFromRun(run: PersistedRun, directory: string, journal: Journal, 
   const createdAt = typeof previous?.createdAt === "string" ? previous.createdAt : fallbackCreatedAt;
   const failedAt = run.failedAt ?? run.error?.failedAt;
   const replayablePaths = [...new Set([...(run.retry?.completedPaths ?? []), ...Object.keys(journal.completed)])];
-  const incompletePaths = [...new Set([...(run.retry?.incompletePaths ?? []), ...(failedAt ? [failedAt] : [])])];
-  return { schemaVersion: 1, runId: run.id, sessionId: run.sessionId, workflowName: run.workflowName, state: run.state, createdAt, updatedAt: now, ...(previous?.terminalAt || HARD_TERMINAL_RUN_STATES.has(run.state) ? { terminalAt: previous?.terminalAt ?? now } : {}), usage: budgetUsage(run.usage), agents: run.agents.map(({ id, name, label, state, attempts }) => ({ id, name, ...(label ? { label } : {}), state, attempts })), ...(run.error ? { error: run.error } : {}), ...(failedAt ? { failedAt } : {}), replayablePaths, incompletePaths, artifacts: summaryArtifacts(directory) };
+  const incompletePaths = [...new Set([...(run.retry?.incompletePaths ?? []), ...(failedAt ? [failedAt] : []), ...(run.scriptCalls ?? []).filter((call) => call.finishedAt === undefined || call.error).map((call) => call.path), ...Object.keys(journal.awaiting ?? {})])];
+  return { schemaVersion: 1, runId: run.id, sessionId: run.sessionId, workflowName: run.workflowName, state: run.state, ...(run.interruptionReason ? { interruptionReason: run.interruptionReason } : {}), createdAt, updatedAt: now, ...(previous?.terminalAt || HARD_TERMINAL_RUN_STATES.has(run.state) ? { terminalAt: previous?.terminalAt ?? now } : {}), usage: budgetUsage(run.usage), agents: run.agents.map(({ id, name, label, state, attempts }) => ({ id, name, ...(label ? { label } : {}), state, attempts })), ...(run.error ? { error: run.error } : {}), ...(failedAt ? { failedAt } : {}), replayablePaths, incompletePaths, artifacts: summaryArtifacts(directory) };
 }
 function systemPromptStoragePath(directory: string): string { return join(directory, SYSTEM_PROMPT_STORAGE); }
 function systemPromptRecordsPath(directory: string): string { return join(systemPromptStoragePath(directory), SYSTEM_PROMPT_RECORDS); }
@@ -360,13 +360,14 @@ export class RunStore {
     return [...operations.values()].map((operation) => structuredClone(operation));
   }
 
-  async awaitCheckpoint(checkpoint: AwaitingCheckpoint): Promise<boolean | undefined> {
+  async awaitCheckpoint(checkpoint: AwaitingCheckpoint, recordPending = true): Promise<boolean | undefined> {
     const replayed = await this.replay(checkpoint.path);
     if (replayed) {
       const result = decodeBooleanCheckpointResult(replayed.value);
       if (result === undefined) throw new WorkflowError("RESUME_INCOMPATIBLE", "Persisted checkpoint result is invalid");
       return result;
     }
+    if (!recordPending) return undefined;
     return this.updateJournal((journal) => {
       const completed = journal.completed[checkpoint.path];
       if (completed) {

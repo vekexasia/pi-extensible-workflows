@@ -406,7 +406,7 @@ export async function loadPersistedSummaries(cwd: string, sessionId: string | un
 export function formatPersistedRunSummary(summary: InspectedRunSummary, sessionId = summary.sessionId): string {
   const counts = summary.agents.reduce<Record<string, number>>((result, agent) => { result[agent.state] = (result[agent.state] ?? 0) + 1; return result; }, {});
   const status = Object.entries(counts).map(([state, count]) => `${state}=${String(count)}`).join(", ") || "agents=0";
-  return `${sessionId} ${summary.runId} ${summary.workflowName} ${summary.state} ${status} updated=${summary.updatedAt}${summary.result ? ` result=${summary.result.status}` : ""}`;
+  return `${sessionId} ${summary.runId} ${summary.workflowName} ${summary.state}${summary.interruptionReason ? ` (${summary.interruptionReason})` : ""} ${status} updated=${summary.updatedAt}${summary.result ? ` result=${summary.result.status}` : ""}`;
 }
 function nextState(current: InspectorViewState, key: string, workflowCount: number): InspectorViewState {
   if (current.view === "list") {

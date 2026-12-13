@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { link, mkdir, open, readFile, readdir, rename, rm, stat } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { link, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, uptime } from "node:os";
 import { join } from "node:path";
 import { WorkflowError } from "./types.js";
@@ -60,19 +60,6 @@ export async function hasLiveSessionLease(cwd: string, sessionId: string, home =
   return processAlive(candidate.pid, candidate.startedAt);
 }
 
-function sameOwner(left: SessionOwner | undefined, right: SessionOwner | undefined): boolean {
-  if (left === undefined || right === undefined) return false;
-  return left.pid === right.pid && left.token === right.token;
-}
-
-async function restoreLease(path: string, stale: string): Promise<void> {
-  try { await link(stale, path); }
-  catch (error) {
-    if (!isNodeError(error, "EEXIST") && !isNodeError(error, "ENOENT")) throw error;
-  }
-  await rm(stale, { force: true });
-}
-
 async function cleanupRunTemps(directory: string, entries: readonly { name: string; isDirectory(): boolean }[]): Promise<void> {
   await Promise.all(entries.map(async (entry) => {
     const match = entry.isDirectory() ? RUN_CREATE_TEMP.exec(entry.name) : undefined;
@@ -97,51 +84,60 @@ export class SessionLease {
   }
 }
 
+function decodeOwnerText(text: string): SessionOwner | undefined {
+  try { return decodeSessionOwner(JSON.parse(text)); } catch { return undefined; }
+}
+function ownerKey(text: string): string { return createHash("sha256").update(text).digest("hex"); }
+
 export async function acquireSessionLease(cwd: string, sessionId: string, home = homedir()): Promise<SessionLease> {
   const directory = runsDirectory(cwd, sessionId, home);
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const path = join(directory, SESSION_OWNER_FILE);
-  for (;;) {
-    const token = randomUUID();
-    const owner: SessionOwner = { pid: process.pid, token, startedAt: Date.now() };
-    try {
-      const handle = await open(path, "wx", 0o600);
-      try { await handle.writeFile(`${JSON.stringify(owner)}\n`, "utf8"); } finally { await handle.close(); }
-      return new SessionLease(path, token);
-    } catch (error) {
-      if (!isNodeError(error, "EEXIST")) throw error;
-      let existingOwner: SessionOwner | undefined;
-      let existingText = "";
-      try {
-        existingText = await readFile(path, "utf8");
-        existingOwner = decodeSessionOwner(JSON.parse(existingText));
-        if (existingOwner && await processAlive(existingOwner.pid, existingOwner.startedAt)) throw new WorkflowError("RUN_OWNED", `Pi session ${sessionId} is already owned by process ${String(existingOwner.pid)}`);
-      } catch (readError) {
-        if (readError instanceof WorkflowError) throw readError;
-        if (isNodeError(readError, "ENOENT")) continue;
-        existingOwner = undefined;
-      }
-      if (existingOwner === undefined) {
-        const age = await stat(path).then((value) => Date.now() - value.mtimeMs).catch(() => 0);
+  const token = randomUUID();
+  const candidate = join(directory, `.owner-${String(process.pid)}-${token}.tmp`);
+  const owner: SessionOwner = { pid: process.pid, token, startedAt: Date.now() };
+  const owned = (pid: number) => new WorkflowError("RUN_OWNED", `Pi session ${sessionId} is already owned by process ${String(pid)}`);
+  const readOwner = (file: string) => readFile(file, "utf8").catch((error: unknown) => { if (!isNodeError(error, "ENOENT")) throw error; return undefined; });
+  await writeFile(candidate, `${JSON.stringify(owner)}\n`, { flag: "wx", mode: 0o600 });
+  try {
+    for (;;) {
+      try { await link(candidate, path); break; }
+      catch (error) { if (!isNodeError(error, "EEXIST")) throw error; }
+      const existing = await readOwner(path);
+      if (existing === undefined) continue;
+      const current = decodeOwnerText(existing);
+      if (current && await processAlive(current.pid, current.startedAt)) throw owned(current.pid);
+      if (!current) {
+        const age = await stat(path).then((value) => Date.now() - value.mtimeMs, (error: unknown) => { if (!isNodeError(error, "ENOENT")) throw error; return undefined; });
+        if (age === undefined) continue;
         if (age < SESSION_OWNER_WRITE_GRACE_MS) throw new WorkflowError("RUN_OWNED", `Pi session ${sessionId} has an active ownership lease`);
       }
-      const stale = `${path}.${randomUUID()}.stale`;
-      try {
-        await rename(path, stale);
-        const movedText = await readFile(stale, "utf8");
-        let movedOwner: SessionOwner | undefined;
-        try { movedOwner = decodeSessionOwner(JSON.parse(movedText)); } catch { movedOwner = undefined; }
-        if (movedOwner === undefined) {
-          if (movedText === existingText) await rm(stale, { force: true });
-          else await restoreLease(path, stale);
-          continue;
-        }
-        if (!sameOwner(existingOwner, movedOwner)) { await restoreLease(path, stale); continue; }
-        await rm(stale, { force: true });
+      // Elect one reclaimer per observed owner. A dead reclaimer has its own exclusive successor
+      // claim, so even a crash during takeover is recoverable. The owner file is never moved aside:
+      // contenders see either the old, dead owner or the new owner, with no unlocked window.
+      const prefix = join(directory, `.reclaim-${ownerKey(existing)}`);
+      let claim = prefix;
+      for (;;) {
+        try { await link(candidate, claim); break; }
+        catch (error) { if (!isNodeError(error, "EEXIST")) throw error; }
+        const previous = await readOwner(claim);
+        if (previous === undefined) continue;
+        const reclaimer = decodeOwnerText(previous);
+        if (!reclaimer) throw new WorkflowError("RUN_OWNED", `Pi session ${sessionId} has an invalid reclamation lease`);
+        if (await processAlive(reclaimer.pid, reclaimer.startedAt)) throw owned(reclaimer.pid);
+        claim = `${prefix}-${ownerKey(previous)}`;
       }
-      catch (reclaimError) { if (isNodeError(reclaimError, "ENOENT")) continue; throw reclaimError; }
+      try {
+        if (await readOwner(path) !== existing) continue;
+        await rename(candidate, path);
+        break;
+      } finally { await rm(claim, { force: true }).catch(() => undefined); }
     }
-  }
+    // Old claim files can survive a crash between replacing the owner and releasing the claim.
+    // They are harmless once the owner's generation changes and can be removed by its new owner.
+    await readdir(directory).then((entries) => Promise.all(entries.filter((name) => /^\.reclaim-[0-9a-f]{64}(?:-[0-9a-f]{64})?$/.test(name)).map((name) => rm(join(directory, name), { force: true })))).catch(() => undefined);
+    return new SessionLease(path, token);
+  } finally { await rm(candidate, { force: true }).catch(() => undefined); }
 }
 
 export async function listRunIds(cwd: string, sessionId: string, home = homedir(), cleanTemps = true): Promise<string[]> {

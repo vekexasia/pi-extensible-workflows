@@ -14,6 +14,8 @@ Usage:
 Commands:
   run <workflow-name> [args]      Run a registered workflow headlessly
   run --script <path>             Run a workflow from a JavaScript file
+  retry <run-id>                  Retry a failed workflow as a child run
+  resume <run-id>                 Continue an interrupted or budget-exhausted run
   export <workflow-name>          Export a workflow as a standalone launcher
   bundle <workflow-name>          Package a workflow as a portable bundle
   inspect [session-id]            Inspect workflow runs (interactive, --json or --summary)
@@ -68,6 +70,8 @@ void test("missing and unknown commands print structured help on stderr", async 
 void test("all top-level commands handle help without running", async () => {
   const cases: readonly [readonly string[], RegExp][] = [
     [["run", "--help"], /^Usage: piewf run /],
+    [["retry", "--help"], /^Usage: piewf retry /],
+    [["resume", "--help"], /^Usage: piewf resume /],
     [["export", "--help"], /^Usage: piewf export /],
     [["bundle", "--help"], /^Usage: piewf bundle /],
     [["doctor", "--help"], /^Usage: piewf doctor /],

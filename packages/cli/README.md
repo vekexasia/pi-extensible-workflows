@@ -23,10 +23,16 @@ piewf inspect [session-id] [--json|--summary] [--failed]
 piewf transcript <session-file>
 piewf run <workflow-name> [workflow arguments]
 piewf run --script <workflow.js> [--name <workflow-name>] [--input <json>]
+piewf resume <run-id> [--budget <json>] [--approve-budget]
+piewf retry <run-id>
 piewf export <workflow-name> [--name <command>] [--output <path>] [--force]
 piewf bundle <workflow-name> [--name <command>] [--output <directory>] [--force]
 piewf share <run-id>
 ```
+
+Run, resume and retry exit with 0 on success, 2 on interruption or budget exhaustion, and 1 on failure or refusal. In an interactive terminal, the first Ctrl-C requests a pause and the second interrupts. Without a TTY, the first SIGINT interrupts. Once interruption is requested, one more Ctrl-C or SIGINT forces the process to exit by SIGINT rather than returning 2, even if saving the interrupted state fails or stalls. Resume can recover an unfinished run from its last saved state once storage is available.
+
+Portable bundle launchers offer Stop but not Pause or run recovery. Ctrl-C interrupts on the first press.
 
 Use `piewf --help` for structured command help. Every command also supports `--help` and `-h`.
 

@@ -97,6 +97,7 @@
   "license": "MIT",
   "dependencies": {
     "acorn": "^8.17.0",
+    "eslint-scope": "9.1.2",
     "minimatch": "^11.0.8"
   },
   "publishConfig": {

@@ -8,14 +8,14 @@ import { Type, type Static, type TSchema } from "typebox";
 import { copyToClipboard, getAgentDir, ModelSelectorComponent, SettingsManager, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type ExtensionToolContext, type ModelRuntime, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { FairAgentScheduler, getAgentAttempts, WorkflowAgentExecutor, localAgentTransport, type AgentActivity, type AgentAttempt, type AgentExecutionRoot, type AgentProgress, type AgentProviderFailure, type AgentProviderRecovery } from "./agent-execution.js";
 import { RunLifecycle, WorkflowEventPublisher, evidenceBridge, hostSessionContext, nextNamedOccurrence, withWorkflowFunctions, withoutActiveShells, workflowRunContext, type WorkflowEventSink, type WorkflowRunRecord, type WorkflowToolUpdate } from "./host-runtime.js";
-import { createWorkflowRecovery, persistedFailure, type ModelRegistryCapability } from "./host-recovery.js";
+import { createWorkflowRecovery, persistedFailure, type ModelRegistryCapability, type WorkflowRecoveryContext } from "./host-recovery.js";
 import { registerWorkflowNavigator, type WorkflowNavigatorDependencies } from "./host-navigator.js";
 import { acquireSessionLease, isPersistedRun, listPersistedSessionIds, listRunIds, RunStore, SessionLease, structuralPath as operationPath } from "./persistence.js";
 import { retainTerminalRuns } from "./retention.js";
 import type { PersistedRun, WorktreeReference } from "./persistence.js";
 import { validateBudget, WorkflowBudgetRuntime } from "./budget.js";
 import { SerialLane, asWorkflowError, createLaunchSnapshot, errorCode, errorText, fail, isNodeError, jsonValue, modelAliasErrorName, object, parseModelReference, positiveInteger, reachableTools, resolveModelReference, VIRTUAL_MODEL_PROVIDER, sanitizeDisplayText, validateModelAliases } from "./utils.js";
-import { loadCodemodeToolsSetting, preflight, resolveAgentResourcePolicy, staticAgentPreparationOptions, resolveWorkflowSettings, validateCheckpoint, validateModelAliasAvailability, validateWorkflowLaunchWithRegistry, workflowProjectSettingsPath, workflowSettingsPath, workflowToolExposure } from "./validation.js";
+import { loadCodemodeToolsSetting, preflight, resolveAgentResourcePolicy, scriptWorkflowFunctionReferences, staticAgentPreparationOptions, resolveWorkflowSettings, validateCheckpoint, validateModelAliasAvailability, validateWorkflowLaunchWithRegistry, workflowProjectSettingsPath, workflowSettingsPath, workflowToolExposure } from "./validation.js";
 import { beginWorkflowExtensionLoading, loadingRegistry, resetWorkflowRegistryIfIdle, retainWorkflowRegistry, type WorkflowRegistryApi } from "./registry.js";
 import { agentHandleTurnPath, agentIdentityPath, agentWorktree, encoded, executeShellCommand, persistActiveAgentAttempt, persistAgentAttempts, readShellResult, runWorkflow, shellIdentityPath, toolIdentityPath } from "./execution.js";
 import { prepareScriptToolLoadout, scriptTool, scriptToolContext, scriptToolValue, validateScriptToolReferences } from "./script-tools.js";
@@ -236,9 +236,9 @@ function modelInventory(root: ModelSpec | undefined, registry: ModelRegistryCapa
   if (rootName) { knownModels.add(rootName); availableModels.add(rootName); }
   return { knownModels, availableModels };
 }
-function resumeHostContext(ctx: unknown): { model: { provider: string; id: string } | undefined; modelRegistry: ModelRegistryCapability | undefined; deliveryContext: CompletionDeliveryContext; toolContext: ExtensionToolContext | undefined } {
+function resumeHostContext(ctx: unknown): WorkflowRecoveryContext {
   const model = object(ctx) && object(ctx.model) && typeof ctx.model.provider === "string" && typeof ctx.model.id === "string" ? { provider: ctx.model.provider, id: ctx.model.id } : undefined;
-  return { model, modelRegistry: contextHostCapabilities(ctx).modelRegistry, deliveryContext: completionContext(ctx), toolContext: scriptToolContext(ctx) };
+  return { headless: object(ctx) && ctx.headless === true, model, modelRegistry: contextHostCapabilities(ctx).modelRegistry, deliveryContext: completionContext(ctx), toolContext: scriptToolContext(ctx) };
 }
 // State is rewritten on every update, so large shell inputs and errors are kept as prefixes.
 const SCRIPT_CALL_TEXT_LIMIT_BYTES = 16 * 1024;
@@ -310,6 +310,21 @@ async function inspectStaticAgentConfigurations(executor: WorkflowAgentExecutor,
 export function widgetAgentsOpener(open: (ctx: ExtensionContext, key: string) => Promise<void>): AgentsOpener {
   const available = (ctx: ExtensionContext): boolean => ctx.mode === "tui" && ctx.hasUI;
   return { available, open: (ctx, key) => { if (available(ctx)) void open(ctx, key).catch(() => {}); } };
+}
+
+interface HeadlessWorkflowHost {
+  ensureSessionLease(cwd: string, sessionId: string): Promise<void>;
+  ready(): Promise<void> | undefined;
+  adoptSession(): void;
+  resumeHeadless(runId: string, context: unknown, signal: AbortSignal, budget: JsonValue | undefined, approveBudget: boolean, update: NonNullable<WorkflowRunRecord["update"]>): Promise<unknown>;
+  controlForeground(runId: string, action: "pause" | "cancel-pause" | "stop" | "interrupt"): Promise<void>;
+}
+// The CLI can load a separate copy of the core extension through Pi's resource loader.
+const headlessWorkflowHost = Symbol.for("pi-extensible-workflows/headless-workflow-host-v1");
+export function getHeadlessWorkflowHost(definition: object): HeadlessWorkflowHost | undefined {
+  const host: unknown = Reflect.get(definition, headlessWorkflowHost);
+  if (object(host) && typeof host.ensureSessionLease === "function" && typeof host.ready === "function" && typeof host.adoptSession === "function" && typeof host.resumeHeadless === "function" && typeof host.controlForeground === "function") return host as unknown as HeadlessWorkflowHost;
+  return undefined;
 }
 
 export default function workflowExtension(pi: WorkflowExtensionAPI, home?: string, clipboard = copyToClipboard, transport: AgentTransport = localAgentTransport, agentDir?: string, additionalSkillPaths: readonly string[] = [], openWorkspace: OpenAgentsWorkspace = openAgentsWorkspace) {
@@ -508,7 +523,11 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
     });
     return { cwd, sessionId, ...(port === undefined ? {} : { port }), loadRuns, loadSubagents, loadMetadata: async () => ({ runs: await loadRunsMetadata(), subagents: await loadSubagentsMetadata() }), loadTranscript, handleAction: (request: Readonly<TrajectoryActionRequest>) => trajectoryAction(request, context) };
   };
-  const withLiveActivities = (run: PersistedRun): PersistedRun => liveAgents.overlay(run);
+  const withLiveActivities = (run: PersistedRun): PersistedRun => {
+    const live = liveAgents.overlay(run);
+    const operations = run.state === "pausing" ? runs.get(run.id)?.lifecycle.operations : undefined;
+    return operations?.length ? { ...live, activeTools: [...(live.activeTools ?? []), ...operations] } : live;
+  };
   /** Overlays the in-memory lifecycle state and budget usage of an active run onto its persisted record. */
   const overlayLiveRun = (run: PersistedRun): PersistedRun => {
     const active = runs.get(run.id);
@@ -582,7 +601,7 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
     let registered = () => undefined;
     const starting = new Promise<void>((resolve) => { registered = () => { order.starting.delete(starting); resolve(); }; });
     order.starting.add(starting);
-    await order.phase;
+    await lifecycle.waitForPhase(order.phase);
     await lifecycle.enter().catch((error: unknown) => { registered(); throw error; });
     return registered;
   };
@@ -592,7 +611,7 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
       const order = phaseOrder(store);
       const prior = order.phase;
       const entered = [...order.starting];
-      const applied = (async () => { await prior; await Promise.all(entered); await applyPhase(phase); })();
+      const applied = (async () => { await lifecycle.waitForPhase(prior.then(() => Promise.all(entered))); await applyPhase(phase); })();
       order.phase = applied.then(() => undefined, () => undefined);
       await applied;
     };
@@ -661,6 +680,7 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
       try {
         const cwd = identity.worktreeOwner ? (await persistWorktree(store, metadata, identity.worktreeOwner)).cwd : store.cwd;
         const result = await executeShellCommand(command, options, signal, cwd);
+        if (signal.aborted) fail("CANCELLED", "Workflow cancelled");
         if (!jsonValue(result)) fail("SHELL_FAILED", "Shell result is not JSON-compatible");
         await store.complete(path, result);
         return result;
@@ -733,11 +753,17 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
     if (next !== "pausing") run.budget.transition(next);
     const persisted = await persistRunState(store, metadata, (current) => {
       const nextRun = { ...current, state: next, ...run.budget.snapshot() };
+      if (next === "interrupted" && reason === "pause") nextRun.interruptionReason = "pause";
+      else delete nextRun.interruptionReason;
       if (next === "running" || next === "completed") { delete nextRun.error; delete nextRun.failedAt; }
       if (next === "running" && (previous === "paused" || previous === "interrupted" || previous === "budget_exhausted") && nextRun.delivery?.state === "delivered") nextRun.delivery = { ...nextRun.delivery, state: "pending" };
       return nextRun;
     });
     await eventPublisher.runState(store, metadata, previous, next, reason);
+    if (next === "interrupted" && reason === "pause") {
+      run.abortController.abort();
+      run.execution?.cancel();
+    }
     runs.get(store.runId)?.update?.(workflowToolUpdate(withLiveActivities(persisted)));
   });
   const scheduler = new FairAgentScheduler(async ({ id, runId, tuiIndex, parentId, prompt, options, signal, setSteer }) => {
@@ -928,14 +954,25 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
     backgroundCheckpointDeliveries.add(key);
     deliver(pi, `Workflow ${workflowName} checkpoint ${checkpoint.name}: ${checkpoint.prompt}\nContext: ${JSON.stringify(checkpoint.context)}\nRespond with workflow_respond.`, !shuttingDown);
   };
-  const checkpointBridge = (runId: string, store: RunStore, metadata: WorkflowMetadata, foreground: boolean | (() => boolean), ui?: { select?: (prompt: string, options: string[]) => Promise<string | undefined> }, headless = false) => {
+  const checkpointBridge = (runId: string, store: RunStore, metadata: WorkflowMetadata, foreground: boolean | (() => boolean), ui?: { select?: (prompt: string, options: string[]) => Promise<string | undefined> }, headless = false, recovering = false) => {
     const checkpointCounters = new Map<string, number>();
     const isForeground = () => typeof foreground === "function" ? foreground() : foreground;
     return async (raw: Readonly<Record<string, JsonValue>>, signal: AbortSignal): Promise<boolean> => {
       const input = validateCheckpoint(raw);
       const label = nextNamedOccurrence(checkpointCounters, input.name);
       const path = operationPath("checkpoint", label);
-      if (headless) fail("RESUME_INCOMPATIBLE", "Headless CLI checkpoints are unsupported");
+      if (headless) {
+        const run = runs.get(runId);
+        if (!run) fail("CANCELLED", "Workflow cancelled");
+        await run.lifecycle.enter();
+        try {
+          if (signal.aborted) fail("CANCELLED", "Workflow cancelled");
+          const answer = await store.awaitCheckpoint({ ...input, name: label, path }, recovering);
+          if (answer !== undefined) return answer;
+          if (recovering) fail("CHECKPOINT_REQUIRES_UI", `Checkpoint ${label} needs a decision. Open the original Pi session and use /workflow to continue and answer it.`);
+          fail("RESUME_INCOMPATIBLE", "Headless CLI checkpoints are unsupported");
+        } finally { await run.lifecycle.leave(); }
+      }
       if (isForeground() && !ui?.select) fail("RESUME_INCOMPATIBLE", "Foreground checkpoints require UI");
       const alreadyAwaiting = (await store.awaitingCheckpoints()).some((checkpoint) => checkpoint.path === path);
       const replayed = await store.awaitCheckpoint({ ...input, name: label, path });
@@ -977,7 +1014,7 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
     description: string,
     parameters: P,
     outputSchema: TSchema,
-    run: (params: Static<P>, signal: AbortSignal, ctx: unknown) => Promise<{ text: string; details: unknown; structured: unknown }>,
+    run: (params: Static<P>, signal: AbortSignal, ctx: unknown, onUpdate?: WorkflowRunRecord["update"]) => Promise<{ text: string; details: unknown; structured: unknown }>,
   ) => {
     pi.registerTool({
       name,
@@ -986,9 +1023,9 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
       parameters,
       outputSchema,
       ...workflowToolExposure(name, codemodeTools),
-      async execute(_id, params, signal: AbortSignal, _onUpdate, ctx) {
+      async execute(_id, params, signal: AbortSignal, onUpdate, ctx) {
         try {
-          const result = await run(params, signal, ctx);
+          const result = await run(params, signal, ctx, onUpdate);
           return { content: [{ type: "text" as const, text: result.text }], details: result.details, structuredContent: result.structured as JsonValue };
         } catch (error) {
           throw mainAgentError(error);
@@ -1041,7 +1078,6 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
     },
   );
   let catalogRegistered = false;
-  let sessionStarted = false;
   const registerCatalog = (cwd: string, trustedProject: boolean) => {
     if (catalogRegistered || !pi.getActiveTools().includes("workflow")) return;
     const catalog = registry.catalog({ cwd, projectTrusted: trustedProject, globalSettingsPath: workflowSettingsPath(extensionAgentDir) });
@@ -1074,6 +1110,32 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
   const activeSnapshotTools = (tools: readonly string[], active: ReadonlySet<string> | "session") => active === "session"
     ? new Set(tools.filter((tool) => reachableTools(pi).includes(tool) && tool !== "workflow_catalog"))
     : new Set(tools.filter((tool) => active.has(tool) || tool === "workflow_catalog"));
+  const validateRecoveryCapabilities = async (store: RunStore, snapshot: Readonly<LaunchSnapshot>, trustedProject: boolean, headless: boolean | undefined): Promise<void> => {
+    if (snapshot.projectTrusted === false && trustedProject) fail("RESUME_INCOMPATIBLE", "The original run did not allow project resources. Recover without project approval.");
+    const globals = registry.globals();
+    const unavailable = snapshot.workflowFunctions?.filter((name) => !Object.hasOwn(globals, name));
+    const legacy = headless && unavailable === undefined;
+    if (!legacy && !unavailable?.length) return;
+    const references = scriptWorkflowFunctionReferences(snapshot.script, unavailable);
+    if (!references) fail("RESUME_INCOMPATIBLE", "Cannot verify workflow function dependencies: this older run has no function inventory and accesses the sandbox globals indirectly. Use explicit function references and launch a new run.");
+    const unresolved = references.filter((name) => !Object.hasOwn(globals, name));
+    // Without an inventory, an unresolved script reference alone does not establish a missing extension function.
+    const required = new Set(legacy ? [] : unresolved);
+    // Host functions can invoke other functions that the script never names. Check known invocations as well.
+    const summary = await store.loadSummary();
+    for (const path of [...summary.replayablePaths, ...summary.incompletePaths]) {
+      if (!path.startsWith("function/")) continue;
+      const name = decodeURIComponent(path.split("/").at(-2) ?? "");
+      if (name && (legacy ? !Object.hasOwn(globals, name) : unavailable?.includes(name))) required.add(name);
+    }
+    if (required.size) {
+      const guidance = legacy && snapshot.projectTrusted === undefined
+        ? "The original project approval was not recorded, so project resources stay unavailable: restore the original non-project extensions, or launch a new run if it needs project access."
+        : "Restore the original extensions and their project approval if needed.";
+      fail("RESUME_INCOMPATIBLE", `Required workflow functions are unavailable: ${[...required].join(", ")}. ${guidance}`);
+    }
+    if (legacy && unresolved.length) fail("RESUME_INCOMPATIBLE", `Cannot verify workflow function dependencies: this older run has no function inventory. Recovery could not verify initialization or availability for: ${unresolved.join(", ")}. If the original run used non-project extensions to supply any of these names, restore those extensions and try again. If recovery is still refused, launch a new run.`);
+  };
   const resumeLaunchPrologue = async (input: {
     snapshot: Readonly<LaunchSnapshot>;
     cwd: string;
@@ -1141,6 +1203,7 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
           const schema = object(options.outputSchema) ? options.outputSchema : undefined;
           const sessionPath = identity.handle !== undefined && identity.turn !== undefined ? await handleTurnInput(store, identity.handle, identity.turn) : undefined;
           const continuity = identity.handle === undefined ? undefined : sessionPath ? "continued" as const : "fresh" as const;
+          if (agentSignal.aborted) fail("CANCELLED", "Workflow cancelled");
           return { spawned: scheduler.spawn(runId, prompt, { label, ...(requestedLabel ? { requestedLabel } : {}), ...(identity.parentBreadcrumb ? { parentBreadcrumb: identity.parentBreadcrumb } : {}), cwd: agentCwd, tools, ...(skills ? { skills } : {}), ...(extensions ? { extensions } : {}), ...worktree, ...(model ? { model } : {}), ...(contextFiles ? { contextFiles } : {}), ...(schema ? { schema } : {}), ...(typeof options.retries === "number" ? { retries: options.retries } : {}), ...(positiveInteger(options.timeoutMs) || options.timeoutMs === null ? { timeoutMs: options.timeoutMs } : {}), ...(sessionPath ? { sessionPath } : {}), ...(continuity ? { continuity } : {}), agentOptions: options, agentIdentity: identity, configuration }) };
         });
         registered();
@@ -1150,14 +1213,16 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
         if (agentSignal.aborted) cancel(); else agentSignal.addEventListener("abort", cancel, { once: true });
         const outcome = await spawned.result.finally(() => { agentSignal.removeEventListener("abort", cancel); });
         if (!outcome.ok) throw new WorkflowError(outcome.error.code as WorkflowErrorCode, outcome.error.message);
-        await store.complete(path, outcome.value);
-        scheduler.releaseResult(spawned.id);
+        try {
+          if (agentSignal.aborted) fail("CANCELLED", "Workflow cancelled");
+          await store.complete(path, outcome.value);
+        } finally { scheduler.releaseResult(spawned.id); }
         return outcome.value;
       } finally { registered(); await lifecycle.leave(); }
     };
   };
   const recovery = createWorkflowRecovery({
-    pi, home, runs, scheduler, eventPublisher, persistRunState, projectTrusted, resumeHostContext, ensureSessionLease, coordinateRunMutation, createAgentExecutor, activeSnapshotTools, frozenResourcePolicy, resolveLaunchPrologue: resumeLaunchPrologue, workflowAgentHandler, shellForRun, toolForRun, resolveWorktree, checkpointBridge, phaseBridge, logBridge, lifecycleFor, createProviderErrorRecovery, cleanupTerminalRun, deliver: (content) => { deliver(pi, content, !shuttingDown); }, deliverTerminal: deliveryController.deliverTerminal, trackDelivery: deliveryController.trackDelivery, workflowToolUpdate, registry, modelSpec,
+    pi, home, runs, scheduler, eventPublisher, persistRunState, projectTrusted, resumeHostContext, ensureSessionLease, coordinateRunMutation, createAgentExecutor, activeSnapshotTools, frozenResourcePolicy, validateRecoveryCapabilities, resolveLaunchPrologue: resumeLaunchPrologue, workflowAgentHandler, shellForRun, toolForRun, resolveWorktree, checkpointBridge, phaseBridge, logBridge, lifecycleFor, createProviderErrorRecovery, cleanupTerminalRun, deliver: (content) => { deliver(pi, content, !shuttingDown); }, deliverTerminal: deliveryController.deliverTerminal, trackDelivery: deliveryController.trackDelivery, workflowToolUpdate, registry, modelSpec,
   });
   const resumeSelectedWorkflow = async (runId: string, foreground: boolean, context: unknown, budgetPatch?: unknown): Promise<{ workflowName: string; state: "running" | "completed" | "awaiting_approval"; attached: boolean; value?: JsonValue }> => {
     const run = runs.get(runId);
@@ -1213,8 +1278,8 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
     "Retry a failed workflow run by replaying its completed structural operations",
     WORKFLOW_RETRY_PARAMETERS,
     WORKFLOW_RECOVERY_OUTPUT,
-    async (params, signal, ctx) => {
-      const result = await recovery.retryWorkflowRun(params.runId, ctx, signal, params.foreground, params.expectedState);
+    async (params, signal, ctx, onUpdate) => {
+      const result = await recovery.retryWorkflowRun(params.runId, ctx, signal, params.foreground, params.expectedState, onUpdate);
       return { text: completionControlContent(result), details: result, structured: completionControlValue(result) };
     },
   );
@@ -1242,9 +1307,10 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
     const error = run.error ? new WorkflowError(run.error.code, run.error.message) : new WorkflowError(run.state === "stopped" ? "CANCELLED" : "INTERNAL_ERROR", `Workflow ${run.workflowName} ended in ${run.state} without an error`);
     await deliveryController.deliverTerminal(store, formatWorkflowFailureDeliveryFallback(run.workflowName, run.id, store.directory, error, run.state === "failed"), true);
   };
-  pi.on("session_start", async (_event, ctx) => {
-    if (sessionStarted) return;
-    sessionStarted = true;
+  let startup: Promise<void> | undefined;
+  let adoptingSession = false;
+  pi.on("session_start", (_event, ctx) => (startup ??= restoreSession(ctx)));
+  const restoreSession = async (ctx: ExtensionContext) => {
     try {
     releaseWorkflowRegistry = retainWorkflowRegistry();
     registry.freeze();
@@ -1290,8 +1356,9 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
       scheduler.restoreRun(runId, loaded.snapshot.settings.concurrency, loaded.snapshot.identityVersion === LAUNCH_SNAPSHOT_IDENTITY_VERSION ? await store.loadOwnership() : [], () => runs.get(runId)?.budget.checkAgentLaunch(), loaded.snapshot.settings.extensionSettings);
     }
     if (runIds.length > 0) getTrajectoryHost()?.autoAttach(trajectoryProvider, ctx);
-    // Retention is optional housekeeping; start it only after recovery stops reading terminal runs.
-    if (retention !== undefined) void retainTerminalRuns({ cwd: ctx.cwd, sessionId: ctx.sessionManager.getSessionId(), ...(home === undefined ? {} : { home }), allSessions: true, retention }).catch(() => undefined);
+    // An adopted session may still need a terminal source until its retry child exists.
+    // Defer optional housekeeping to a later ordinary session rather than race recovery.
+    if (retention !== undefined && !adoptingSession) void retainTerminalRuns({ cwd: ctx.cwd, sessionId: ctx.sessionManager.getSessionId(), ...(home === undefined ? {} : { home }), allSessions: true, retention }).catch(() => undefined);
     const resumeSelect = uiHostCapabilities(ctx.ui)?.select;
     if (ctx.hasUI && resumeSelect) {
       const interrupted = [...runs.values()].filter((r) => r.lifecycle.state === "interrupted");
@@ -1312,7 +1379,39 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
       await releaseSessionResources();
       throw error;
     }
-  });
+  };
+  // Local host controls for piewf. These are not registered as agent tools or exposed across processes.
+  const localHost: HeadlessWorkflowHost = {
+    ensureSessionLease,
+    adoptSession: () => { adoptingSession = true; },
+    ready: () => startup,
+    async resumeHeadless(runId: string, context: unknown, signal: AbortSignal, budget: JsonValue | undefined, approveBudget: boolean, update: NonNullable<WorkflowRunRecord["update"]>) {
+      const run = runs.get(runId);
+      if (!run || (run.lifecycle.state !== "interrupted" && run.lifecycle.state !== "budget_exhausted")) throw new WorkflowError("RESUME_INCOMPATIBLE", `Run ${runId} is not resumable`);
+      run.update = update;
+      run.foreground = true;
+      if (run.lifecycle.state === "budget_exhausted") return recovery.resumeWorkflowRun(runId, budget, context, signal, true, true, "budget_exhausted", approveBudget);
+      if (budget !== undefined || approveBudget) throw new WorkflowError("RESUME_INCOMPATIBLE", "Budget changes are only supported on budget-exhausted runs");
+      const result = await recovery.coldResumeRun(run, false, {}, projectTrusted(context), { ...resumeHostContext(context), signal }, true);
+      return { state: "completed", value: result?.value };
+    },
+    async controlForeground(runId: string, action: "pause" | "cancel-pause" | "stop" | "interrupt") {
+      const run = runs.get(runId);
+      if (!run || run.lifecycle.state === "interrupted" || SHUTDOWN_TERMINAL_RUN_STATES.has(run.lifecycle.state)) return;
+      if (action === "stop") { await stopWorkflowRun(runId); await run.lifecycle.idle(); return; }
+      if (action === "pause") {
+        if (run.lifecycle.state === "running") await run.lifecycle.pause(true);
+        else if (run.lifecycle.state === "paused") await run.lifecycle.terminal("interrupted", "pause");
+        return;
+      }
+      if (action === "cancel-pause") { if (run.lifecycle.state === "pausing") await run.lifecycle.resume(); return; }
+      await run.lifecycle.terminal("interrupted");
+      run.abortController.abort();
+      run.execution?.cancel();
+      await scheduler.cancelRun(runId);
+      await run.lifecycle.idle();
+    },
+  };
   const workflowTool: ToolDefinition<typeof WORKFLOW_TOOL_PARAMETERS, WorkflowToolResult, WorkflowProgressRenderState> = {
     name: "workflow",
     label: WORKFLOW_TOOL_LABEL,
@@ -1376,7 +1475,7 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
       const store = new RunStore(ctx.cwd, ctx.sessionManager.getSessionId(), runId, home);
       const parentRunId = params.parentRunId;
       const snapshotModels = [...new Set([rootModelName, ...checked.referenced.models])];
-      const snapshot = createLaunchSnapshot({ script, args, metadata: checked.metadata, launchMode: params.foreground ? "foreground" : "background", settings, settingsPath, settingsSources: { ...launch.resolution.sources, concurrency: params.concurrency === undefined ? launch.resolution.sources.concurrency : "per-run options" }, ...(Object.keys(modelAliases).length ? { modelAliases } : {}), ...(budget ? { budget } : {}), ...(checked.referenced.phases.length ? { phases: checked.referenced.phases } : {}), models: snapshotModels, tools: rootTools, agentConfigurations: {}, schemas: checked.schemas });
+      const snapshot = createLaunchSnapshot({ script, args, metadata: checked.metadata, projectTrusted: trustedProject, workflowFunctions: Object.keys(registry.globals()), launchMode: params.foreground ? "foreground" : "background", settings, settingsPath, settingsSources: { ...launch.resolution.sources, concurrency: params.concurrency === undefined ? launch.resolution.sources.concurrency : "per-run options" }, ...(Object.keys(modelAliases).length ? { modelAliases } : {}), ...(budget ? { budget } : {}), ...(checked.referenced.phases.length ? { phases: checked.referenced.phases } : {}), models: snapshotModels, tools: rootTools, agentConfigurations: {}, schemas: checked.schemas });
       const budgetRuntime = new WorkflowBudgetRuntime(budget);
       const initialBudget = budgetRuntime.snapshot();
       const createRun = () => { assertLaunchActive(); return store.create({ id: runId, workflowName: checked.metadata.name, cwd: ctx.cwd, sessionId: ctx.sessionManager.getSessionId(), state: "running", ...(parentRunId !== undefined ? { parentRunId } : {}), agents: [], agentSessions: [], delivery: params.foreground ? { mode: "foreground", state: "attached", toolCallId } : { mode: "background", state: "pending" }, ...(budget ? { budget } : {}), budgetVersion: 1, ...initialBudget }, snapshot); };
@@ -1420,14 +1519,16 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
       runs.set(runId, runRecord);
       if (params.foreground && onUpdate) onUpdate(workflowToolUpdate((await store.load()).run));
       scheduler.addRun(runId, settings.concurrency, () => runs.get(runId)?.budget.checkAgentLaunch(), settings.extensionSettings);
-      const execution = runWorkflow(script, args, withWorkflowFunctions({ tool: (identifier, toolArgs, signal, identity) => toolForRun(store, lifecycle, toolContext, identifier, toolArgs, signal, identity), shell: (command, options, signal, identity) => shellForRun(store, checked.metadata, lifecycle, command, options, signal, identity), agent: workflowAgentHandler(store, checked.metadata, lifecycle, executor, ctx.cwd, runId), worktree: async (owner) => resolveWorktree(store, checked.metadata, owner), checkpoint: checkpointBridge(runId, store, checked.metadata, () => runs.get(runId)?.foreground ?? foregroundAttached, ctx.hasUI ? ctx.ui : undefined, headless), phase: phaseBridge(store, checked.metadata, lifecycle), log: logBridge(store, lifecycle, checked.metadata.name), evidence: evidenceBridge(store, lifecycle) }, store, runContext, registry, settings.extensionSettings), runController.signal);
+      const execution = runWorkflow(script, args, withWorkflowFunctions({ tool: (identifier, toolArgs, signal, identity) => toolForRun(store, lifecycle, toolContext, identifier, toolArgs, signal, identity), shell: (command, options, signal, identity) => shellForRun(store, checked.metadata, lifecycle, command, options, signal, identity), agent: workflowAgentHandler(store, checked.metadata, lifecycle, executor, ctx.cwd, runId), worktree: async (owner) => resolveWorktree(store, checked.metadata, owner), checkpoint: checkpointBridge(runId, store, checked.metadata, () => runs.get(runId)?.foreground ?? foregroundAttached, ctx.hasUI ? ctx.ui : undefined, headless), phase: phaseBridge(store, checked.metadata, lifecycle), log: logBridge(store, lifecycle, checked.metadata.name), evidence: evidenceBridge(store, lifecycle) }, store, runContext, registry, settings.extensionSettings, headless ? lifecycle : undefined), runController.signal);
       runRecord.execution = execution;
       await eventPublisher.runStarted(store, checked.metadata);
       const finish = execution.result.then(async (value) => {
         await scheduler.flush(runId);
+        if (isExternallyEndedRunState(lifecycle.state)) throw new WorkflowError("CANCELLED", "Workflow cancelled");
         if (budgetRuntime.hardExhausted) throw new WorkflowError("BUDGET_EXHAUSTED", "Budgeted work was attempted after hard exhaustion");
         const resultPath = await store.saveResult(value);
         const resultBytes = await store.resultBytes();
+        if (isExternallyEndedRunState(lifecycle.state)) throw new WorkflowError("CANCELLED", "Workflow cancelled");
         await lifecycle.terminal("completed", "completed");
         await eventPublisher.runCompleted(store, checked.metadata, resultPath);
         return { value, resultPath, resultBytes };
@@ -1435,6 +1536,7 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
         await scheduler.flush(runId);
         const typed = error instanceof WorkflowError ? error : new WorkflowError("INTERNAL_ERROR", String(error));
         if (!isExternallyEndedRunState(lifecycle.state)) await lifecycle.terminal(typed.code === "CANCELLED" ? "stopped" : typed.code === "BUDGET_EXHAUSTED" ? "budget_exhausted" : "failed", typed.code);
+        if (headless) await lifecycle.idle();
         const persisted = await persistRunState(store, checked.metadata, (current) => persistedFailure({ ...current, ...budgetRuntime.snapshot() }, typed));
         const ended = lifecycle.state;
         const state = isExternallyEndedRunState(ended) ? ended : "failed";
@@ -1563,7 +1665,8 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
       return textBlock(isPartial ? "Workflow starting..." : runDetails?.preview ?? (content?.type === "text" ? content.text : "Workflow finished"));
     },
   };
-  pi.registerTool({ ...workflowTool, ...workflowToolExposure(workflowTool.name, codemodeTools) });
+  const definition = { ...workflowTool, ...workflowToolExposure(workflowTool.name, codemodeTools), [headlessWorkflowHost]: localHost };
+  pi.registerTool(definition);
   /**
    * The workspace over this Pi session's agents in `scope` with the menus of `loop.providers`; their actions that need Pi's
    * dialogs run with them, and the workspace opens again (runAgentsWorkspace, one at a time across bundles).
@@ -1610,7 +1713,7 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
       await Promise.all([...runs.entries()].map(async ([runId, run]) => {
         const isTerminal = SHUTDOWN_TERMINAL_RUN_STATES.has(run.lifecycle.state);
         if (!isTerminal) {
-          try { await run.lifecycle.terminal("interrupted"); } catch (error) { if (!SHUTDOWN_TERMINAL_RUN_STATES.has(run.lifecycle.state)) throw error; }
+          try { if (run.lifecycle.state !== "interrupted") await run.lifecycle.terminal("interrupted"); } catch (error) { if (!SHUTDOWN_TERMINAL_RUN_STATES.has(run.lifecycle.state)) throw error; }
           run.abortController.abort();
           run.execution?.cancel();
           await scheduler.cancelRun(runId);

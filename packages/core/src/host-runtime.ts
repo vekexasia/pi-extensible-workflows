@@ -12,6 +12,7 @@ import { structuralPath as operationPath } from "./persistence.js";
 export type WorkflowEventSink = { emit: (name: string, payload: unknown) => unknown };
 const inheritedHostAgentPath = new AsyncLocalStorage<readonly string[]>();
 const inheritedHostWorktreeOwner = new AsyncLocalStorage<string>();
+const admittedOperation = new AsyncLocalStorage<{ lifecycle: RunLifecycle; active: boolean }>();
 
 export type WorkflowToolUpdate = { content: [{ type: "text"; text: string }]; details: { runId: string; run: PersistedRun } };
 export type WorkflowRunRecord = {
@@ -52,20 +53,54 @@ export function hostSessionContext(context: unknown): { cwd?: string; sessionId?
 export class RunLifecycle {
   #state: RunState;
   #active = 0;
+  #exitOnPause = false;
   #waiters: Array<() => void> = [];
+  readonly #pauseWaiters = new Set<() => void>();
+  #idleWaiters: Array<() => void> = [];
+  readonly #operations = new Set<{ name: string; startedAt: number }>();
 
   constructor(state: RunState = "running", private readonly changed?: (state: RunState, previousState: RunState, reason?: string) => void | Promise<void>) { this.#state = state; }
   get state(): RunState { return this.#state; }
+  get operations(): readonly { name: string; startedAt: number }[] { return [...this.#operations]; }
+
+  /** A phase queued outside an admitted function must not block work needed to drain that function. */
+  async waitForPhase(phase: Promise<unknown>): Promise<void> {
+    const admitted = admittedOperation.getStore();
+    if (admitted?.lifecycle !== this || !admitted.active) { await phase; return; }
+    if (this.#exitOnPause && this.#state === "pausing") return;
+    let drain = () => { /* assigned synchronously below */ };
+    const pausing = new Promise<void>((resolve) => { drain = resolve; });
+    this.#pauseWaiters.add(drain);
+    try { await Promise.race([phase, pausing]); }
+    finally { this.#pauseWaiters.delete(drain); }
+  }
 
   async enter(): Promise<void> {
-    while (this.#state === "pausing" || this.#state === "paused" || this.#state === "awaiting_input") await new Promise<void>((resolve) => { this.#waiters.push(resolve); });
-    if (this.#state !== "running") throw new WorkflowError("CANCELLED", `Run is ${this.#state}`);
+    const admitted = admittedOperation.getStore();
+    const drainingChild = () => this.#exitOnPause && this.#state === "pausing" && admitted?.lifecycle === this && admitted.active;
+    while ((this.#state === "pausing" && !drainingChild()) || this.#state === "paused" || this.#state === "awaiting_input") await new Promise<void>((resolve) => { this.#waiters.push(resolve); });
+    if (this.#state !== "running" && !drainingChild()) throw new WorkflowError("CANCELLED", `Run is ${this.#state}`);
     this.#active += 1;
   }
 
   async leave(): Promise<void> {
     if (this.#active > 0) this.#active -= 1;
-    if (this.#state === "pausing" && this.#active === 0) await this.#set("paused", "pause");
+    try { await this.#settlePause(); }
+    finally { if (this.#active === 0) for (const resolve of this.#idleWaiters.splice(0)) resolve(); }
+  }
+
+  async idle(): Promise<void> {
+    if (this.#active > 0) await new Promise<void>((resolve) => { this.#idleWaiters.push(resolve); });
+  }
+
+  /** A registered host function may call shell/agent itself; let that already-started operation drain. */
+  async operation<T>(name: string, run: () => Promise<T>): Promise<T> {
+    await this.enter();
+    const activity = { name, startedAt: Date.now() };
+    this.#operations.add(activity);
+    const admitted = { lifecycle: this, active: true };
+    try { return await admittedOperation.run(admitted, run); }
+    finally { admitted.active = false; this.#operations.delete(activity); await this.leave(); }
   }
 
   async enterAwaitingInput(): Promise<void> {
@@ -81,10 +116,18 @@ export class RunLifecycle {
     for (const resolve of this.#waiters.splice(0)) resolve();
   }
 
-  async pause(): Promise<void> {
+  async pause(exitOnPause = false): Promise<void> {
     if (this.#state !== "running") throw new WorkflowError("RESUME_INCOMPATIBLE", `Cannot pause ${this.#state} run`);
+    this.#exitOnPause = exitOnPause;
+    if (exitOnPause) for (const resolve of this.#pauseWaiters) resolve();
     await this.#set("pausing", "pause");
-    if (this.#active === 0 && this.state === "pausing") await this.#set("paused", "pause");
+    await this.#settlePause();
+  }
+
+  async #settlePause(): Promise<void> {
+    if (this.#state !== "pausing" || this.#active !== 0) return;
+    if (this.#exitOnPause) await this.terminal("interrupted", "pause");
+    else await this.#set("paused", "pause");
   }
 
   /** Resumes a paused, interrupted, or budget-exhausted run; on a `pausing` run it cancels the pending pause instead. */
@@ -299,13 +342,29 @@ export function nextNamedOccurrence(counters: Map<string, number>, label: string
 
 function functionBreadcrumb(name: string, occurrence: number): string { return occurrence === 1 ? name : `${name} #${String(occurrence)}`; }
 
-export function withWorkflowFunctions(bridge: WorkflowBridge, store: RunStore, runContext: Readonly<WorkflowRunContext>, registry: WorkflowRegistryApi, settings: Readonly<WorkflowExtensionSettings> = Object.freeze({})): WorkflowBridge {
+async function untilCancelled<T>(signal: AbortSignal, run: () => Promise<T>): Promise<T> {
+  if (signal.aborted) fail("CANCELLED", "Workflow cancelled");
+  let onAbort = () => { /* assigned synchronously below */ };
+  const cancelled = new Promise<never>((_, reject) => {
+    onAbort = () => { reject(new WorkflowError("CANCELLED", "Workflow cancelled")); };
+  });
+  signal.addEventListener("abort", onAbort, { once: true });
+  try { return await Promise.race([cancelled, run()]); }
+  finally { signal.removeEventListener("abort", onAbort); }
+}
+
+export function withWorkflowFunctions(bridge: WorkflowBridge, store: RunStore, runContext: Readonly<WorkflowRunContext>, registry: WorkflowRegistryApi, settings: Readonly<WorkflowExtensionSettings> = Object.freeze({}), headlessLifecycle?: RunLifecycle, allowedFunctions?: readonly string[]): WorkflowBridge {
   const functionAgentOccurrences = new Map<string, number>();
   const functionHandles = new Set<string>();
   const functionShellOccurrences = new Map<string, number>();
   const functionInvokeOccurrences = new Map<string, number>();
   const functionInvokeBreadcrumbOccurrences = new Map<string, number>();
+  const assertActive = (signal: AbortSignal) => {
+    if (headlessLifecycle && (signal.aborted || headlessLifecycle.state === "interrupted" || headlessLifecycle.state === "stopped")) fail("CANCELLED", "Workflow cancelled");
+  };
   const invokeFunction = async (name: string, input: Readonly<Record<string, JsonValue>>, signal: AbortSignal, identity: FunctionIdentity, breadcrumb?: string): Promise<JsonValue> => {
+    assertActive(signal);
+    if (allowedFunctions && !allowedFunctions.includes(name)) fail("RESUME_INCOMPATIBLE", `Workflow function ${name} was not available at launch`);
     const path = identity.path;
     const structuralPath = identity.structuralPath;
     const worktreeOwner = identity.worktreeOwner;
@@ -313,6 +372,7 @@ export function withWorkflowFunctions(bridge: WorkflowBridge, store: RunStore, r
     let stored: JsonValue | undefined;
     const sideEffects: Promise<void>[] = [];
     const ownSideEffect = (effect: () => void | Promise<void>): void => {
+      assertActive(signal);
       let sideEffect: Promise<void>;
       try {
         sideEffect = Promise.resolve(effect());
@@ -425,14 +485,20 @@ export function withWorkflowFunctions(bridge: WorkflowBridge, store: RunStore, r
         return bridge.evidence(content, signal);
       },
     };
-    const result = await inheritedHostAgentPath.run([...structuralPath], async () => registry.invokeFunction(name, input, context, path, { get: () => replayed?.value, put: (_path, value) => { stored = value; } })).finally(() => { closed = true; });
+    const invoke = () => registry.invokeFunction(name, input, context, path, { get: () => replayed?.value, put: (_path, value) => { stored = value; } });
+    const result = await inheritedHostAgentPath.run([...structuralPath], () => headlessLifecycle ? untilCancelled(signal, invoke) : invoke()).finally(() => { closed = true; });
     await Promise.all(sideEffects);
+    assertActive(signal);
     if (!replayed) await store.complete(path, stored ?? result);
     return result;
   };
-  return { ...bridge, functions: registry.globals(), function: (name, input, signal, identity) => {
+  const worktreeBridge = bridge.worktree;
+  const globals = registry.globals();
+  const functions = allowedFunctions ? Object.fromEntries(Object.entries(globals).filter(([name]) => allowedFunctions.includes(name))) : globals;
+  return { ...bridge, ...(headlessLifecycle && worktreeBridge ? { worktree: (owner, signal) => headlessLifecycle.operation("Worktree setup", () => worktreeBridge(owner, signal)) } : {}), functions, function: (name, input, signal, identity) => {
     const expectedPath = operationPath("function", ...identity.structuralPath, name, String(identity.occurrence));
     if (identity.path !== expectedPath) fail("INTERNAL_ERROR", "Workflow function identity path is inconsistent");
-    return invokeFunction(name, input, signal, identity);
+    const invoke = () => invokeFunction(name, input, signal, identity);
+    return headlessLifecycle ? headlessLifecycle.operation(name, invoke) : invoke();
   }};
 }

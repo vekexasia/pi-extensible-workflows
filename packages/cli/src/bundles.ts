@@ -347,7 +347,7 @@ function runnerSource(): string {
     "  await checkRequirements(pi, api);",
     "  const cli = await import(pathToFileURL(join(engine.root, 'dist', 'src', 'cli.js')).href);",
     "  const agentDir = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), '.pi', 'agent');",
-    "  return cli.runCli(['run', manifest.workflow.name, ...argv], { cwd: process.cwd(), agentDir, skillPaths: bundleSkillPaths(), stderr: (text) => process.stderr.write(text) });",
+    "  return cli.runCli(['run', manifest.workflow.name, ...argv], { cwd: process.cwd(), agentDir, skillPaths: bundleSkillPaths(), bundleRecoveryUnsupported: true, stderr: (text) => process.stderr.write(text) });",
     "}",
     "const argv = process.argv.slice(2);",
     "try {",
