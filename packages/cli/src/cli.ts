@@ -335,14 +335,14 @@ function stripTrustOptions(rawArgs: readonly string[]): { args: string[]; trustO
   }
   return { args, ...(trustOverride !== undefined ? { trustOverride } : {}) };
 }
-type WorkflowIo = { write: (text: string) => void; stderr: (text: string) => void; cwd?: string; agentDir?: string; trustOverride?: boolean; isTTY?: boolean; signal?: AbortSignal; skillPaths?: readonly string[]; adoption?: { sessionId: string; validate: () => Promise<void> }; stdin?: ReadStream; bundleRecoveryUnsupported?: boolean; setInterrupt?: (interrupt: (() => void) | undefined) => void; forceInterrupt?: () => void };
+type WorkflowIo = { write: (text: string) => void; stderr: (text: string) => void; cwd?: string; agentDir?: string; trustOverride?: boolean; isTTY?: boolean; signal?: AbortSignal; skillPaths?: readonly string[]; adoption?: { sessionId: string; projectTrusted?: boolean; validate: (projectTrusted: boolean) => Promise<void> }; stdin?: ReadStream; bundleRecoveryUnsupported?: boolean; setInterrupt?: (interrupt: (() => void) | undefined) => void; forceInterrupt?: () => void };
 
 type HeadlessWorkflowResult = { content: Array<{ type: string; text: string }>; details?: unknown };
 type HeadlessWorkflowTool = { name: "workflow" | "workflow_retry"; execute: (toolCallId: string, params: Record<string, JsonValue>, signal: AbortSignal | undefined, onUpdate: ((update: unknown) => void) | undefined, context: unknown) => Promise<HeadlessWorkflowResult> };
 function isHeadlessWorkflowResult(value: unknown): value is HeadlessWorkflowResult { return object(value) && Array.isArray(value.content) && value.content.every((entry) => object(entry) && typeof entry.type === "string" && typeof entry.text === "string"); }
 function isHeadlessWorkflowTool(value: unknown): value is HeadlessWorkflowTool { return object(value) && (value.name === "workflow" || value.name === "workflow_retry") && typeof value.execute === "function"; }
 type ShutdownHandler = (event: unknown, context: unknown) => Promise<void> | void;
-type WorkflowRuntime = { host: ReturnType<typeof getHeadlessWorkflowHost>; session: Awaited<ReturnType<typeof createAgentSessionFromServices>>["session"]; catalog: ReturnType<typeof workflowCatalog>; services: Awaited<ReturnType<typeof createAgentSessionServices>>; workflowTool: HeadlessWorkflowTool; retryTool: HeadlessWorkflowTool; shutdownHandlers: ShutdownHandler[]; loadErrors: readonly string[]; loadedPaths: readonly string[] };
+type WorkflowRuntime = { host: ReturnType<typeof getHeadlessWorkflowHost>; session: Awaited<ReturnType<typeof createAgentSessionFromServices>>["session"]; catalog: ReturnType<typeof workflowCatalog>; services: Awaited<ReturnType<typeof createAgentSessionServices>>; workflowTool: HeadlessWorkflowTool; retryTool: HeadlessWorkflowTool | undefined; shutdownHandlers: ShutdownHandler[]; loadErrors: readonly string[]; loadedPaths: readonly string[] };
 
 async function createWorkflowRuntime(options: WorkflowIo, shutdownHandlers: ShutdownHandler[] = []): Promise<WorkflowRuntime> {
   const cwd = options.cwd ?? process.cwd();
@@ -352,6 +352,7 @@ async function createWorkflowRuntime(options: WorkflowIo, shutdownHandlers: Shut
   const trustStore = new ProjectTrustStore(agentDir);
   const defaultProjectTrust = settingsManager.getDefaultProjectTrust();
   const resolveProjectTrust = async ({ extensionsResult }: { extensionsResult: LoadExtensionsResult }): Promise<boolean> => {
+    if (options.adoption?.projectTrusted === false) return false;
     if (options.trustOverride !== undefined) return options.trustOverride;
     if (!requiredTrust) return true;
     const projectTrustContext = {
@@ -399,7 +400,7 @@ async function createWorkflowRuntime(options: WorkflowIo, shutdownHandlers: Shut
   const tools = candidates.filter(isHeadlessWorkflowTool);
   const workflowTool = tools.find((tool) => tool.name === "workflow");
   const retryTool = tools.find((tool) => tool.name === "workflow_retry");
-  if (!workflowTool || !retryTool) throw new Error(["The workflow runtime could not be initialized", ...loadErrors].join("\n"));
+  if (!workflowTool) throw new Error(["The workflow runtime could not be initialized", ...loadErrors].join("\n"));
   const host = getHeadlessWorkflowHost(workflowTool);
   if (options.adoption && !host) throw new Error(incompatibleHost);
   // Unrelated extension failures stay non-fatal, as before 6.0. The workflow host receives them with the proven loaded
@@ -410,7 +411,7 @@ async function createWorkflowRuntime(options: WorkflowIo, shutdownHandlers: Shut
   if (options.adoption) {
     host?.adoptSession();
     await host?.ensureSessionLease(cwd, session.sessionManager.getSessionId());
-    await options.adoption.validate();
+    await options.adoption.validate(settingsManager.isProjectTrusted());
   }
   await session.bindExtensions({ mode: "print" });
   if (options.adoption) {
@@ -544,10 +545,9 @@ const incompatibleHost = "The loaded workflow extension does not support CLI lif
 
 async function foreground(runtime: WorkflowRuntime, options: WorkflowIo, execute: (signal: AbortSignal, update: ForegroundUpdate) => Promise<unknown>): Promise<number> {
   const host = runtime.host;
-  if (!host) throw new Error(incompatibleHost);
   const tty = options.isTTY ?? process.stderr.isTTY;
   const stdin = options.stdin ?? process.stdin;
-  const keyboard = tty && stdin.isTTY && process.env.TERM !== "dumb";
+  const keyboard = host && tty && stdin.isTTY && process.env.TERM !== "dumb";
   const canPause = !options.bundleRecoveryUnsupported;
   const preflight = new AbortController();
   let run: PersistedRun | undefined;
@@ -558,20 +558,27 @@ async function foreground(runtime: WorkflowRuntime, options: WorkflowIo, execute
   let interruptRequested = false;
   let pending = Promise.resolve();
   const forceExitPrompt = keyboard ? "Ctrl-C again to force exit" : "Send SIGINT again to force exit";
+  const approvalFlag = runtime.services.settingsManager.isProjectTrusted() && hasTrustRequiringProjectResources(options.cwd ?? process.cwd()) ? " --approve" : "";
   const announce = (next: string) => { if (id !== next) { id = next; options.stderr(`Run ID: ${next}\n`); } };
+  const width = () => process.stderr.columns || 80;
+  const confirmationFits = () => width() > "[Cancel]  Confirm Stop".length;
   const actions = (current: PersistedRun) => {
     if (interruptRequested) return forceExitPrompt;
     if (!["running", "pausing", "paused", "awaiting_input"].includes(current.state)) return "";
     const pausing = current.state === "pausing";
     const labels = confirmStop ? ["Cancel", "Confirm Stop"] : [pausing ? "Cancel pause (P)" : "Pause (P)", "Stop (S)"];
     const choices = labels.map((label, index) => index === focus ? `[${label}]` : label).join("  ");
-    if (confirmStop) return `Stop permanently? ${choices}`;
+    if (confirmStop) {
+      if (!confirmationFits()) return "Widen terminal to confirm Stop";
+      return width() > `Stop permanently? ${choices}`.length ? `Stop permanently? ${choices}` : choices;
+    }
     if (!canPause) return "[Stop (S)]";
     if (!pausing) return choices;
     const agents = current.agents.filter((agent) => agent.state === "running").map((agent) => agent.label ?? agent.name);
     const shells = current.activeShells ? [`${String(current.activeShells)} shell`] : [];
     const finishing = [...agents, ...shells, ...(current.activeTools ?? []).map(({ name }) => name)].map((name) => name.replace(/[\p{Cc}\p{Cf}]/gu, " "));
-    return `Pausing… ${choices}${finishing.length ? ` · Finishing: ${finishing.join(", ")}` : ""}`;
+    const controls = width() > `Pausing… ${choices}`.length ? `Pausing… ${choices}` : choices;
+    return `${controls}${finishing.length ? ` · Finishing: ${finishing.join(", ")}` : ""}`;
   };
   const progress = new CliProgress(options.stderr, tty, announce, keyboard ? actions : undefined);
   const update = (value: unknown) => {
@@ -581,7 +588,7 @@ async function foreground(runtime: WorkflowRuntime, options: WorkflowIo, execute
     }
   };
   const control = (action: ForegroundAction) => {
-    if (!run || !["running", "pausing", "paused", "awaiting_input"].includes(run.state)) return;
+    if (!host || !run || !["running", "pausing", "paused", "awaiting_input"].includes(run.state)) return;
     const runId = run.id;
     pending = pending.then(() => host.controlForeground(runId, action)).catch((error: unknown) => {
       progress.finish();
@@ -601,7 +608,7 @@ async function foreground(runtime: WorkflowRuntime, options: WorkflowIo, execute
     } else onAbort();
   };
   const onAbort = () => {
-    if (run && ["running", "pausing", "paused", "awaiting_input"].includes(run.state)) {
+    if (host && run && ["running", "pausing", "paused", "awaiting_input"].includes(run.state)) {
       if (interruptRequested) return;
       interruptRequested = true;
       control("interrupt");
@@ -613,7 +620,7 @@ async function foreground(runtime: WorkflowRuntime, options: WorkflowIo, execute
     if ((canPause || confirmStop) && (key.name === "left" || key.name === "right" || key.name === "up" || key.name === "down" || key.name === "tab")) focus = 1 - focus;
     if (!confirmStop && (key.name === "s" || (key.name === "return" && (!canPause || focus === 1)))) { confirmStop = true; focus = 0; }
     else if (confirmStop && (key.name === "escape" || key.name === "return")) {
-      if (key.name === "return" && focus === 1) control("stop");
+      if (key.name === "return" && focus === 1 && confirmationFits()) control("stop");
       confirmStop = false;
       focus = 0;
     } else if (canPause && !confirmStop && (key.name === "return" || key.name === "p")) {
@@ -632,7 +639,7 @@ async function foreground(runtime: WorkflowRuntime, options: WorkflowIo, execute
   function forceExit(runId: string): void {
     try {
       restoreTerminal();
-      options.stderr(options.bundleRecoveryUnsupported ? `${bundleRecoveryMessage}\n` : `Resume: piewf resume ${runId}\n`);
+      options.stderr(options.bundleRecoveryUnsupported ? `${bundleRecoveryMessage}\n` : `Resume: piewf resume ${runId}${approvalFlag}\n`);
     } finally { options.forceInterrupt?.(); }
   }
   options.setInterrupt?.(onSignal);
@@ -664,18 +671,19 @@ async function foreground(runtime: WorkflowRuntime, options: WorkflowIo, execute
     throw failure;
   }
   if (final?.state === "interrupted") {
-    options.stderr(`Run ${final.id} ${final.interruptionReason === "pause" ? "paused" : "interrupted"}.\nResume: piewf resume ${final.id}\n`);
+    if (final.error?.code === "CHECKPOINT_REQUIRES_UI") throw failure;
+    options.stderr(`Run ${final.id} ${final.interruptionReason === "pause" ? "paused" : "interrupted"}.\nResume: piewf resume ${final.id}${approvalFlag}\n`);
     return 2;
   }
   if (final?.state === "budget_exhausted") {
-    options.stderr(`Run ${final.id} exhausted its budget. Raise or remove the exhausted limits:\npiewf resume ${final.id} --budget '<json>' --approve-budget\n`);
+    options.stderr(`Run ${final.id} exhausted its budget. Raise or remove the exhausted limits:\npiewf resume ${final.id}${approvalFlag} --budget '<json>' --approve-budget\n`);
     return 2;
   }
   if (final?.state === "stopped") {
     options.stderr(`Run ${final.id} stopped and cannot be resumed or retried.\n`);
     return 1;
   }
-  if (final?.state === "failed") options.stderr(`Retry: piewf retry ${final.id}\n`);
+  if (final?.state === "failed") options.stderr(`Retry: piewf retry ${final.id}${approvalFlag}\n`);
   throw failure;
 }
 
@@ -772,23 +780,29 @@ async function recoverWorkflowCli(action: "retry" | "resume", rawArgs: readonly 
   if (sessions.length !== 1) throw new Error(sessions.length ? `Workflow run ${id} is ambiguous in ${cwd}` : `Workflow run ${id} was not found under ${cwd}; use the original project directory`);
   const sessionId = requiredArg(sessions, 0);
   const source = new RunStore(cwd, sessionId, id);
-  const validate = async () => {
+  const { snapshot } = await source.load();
+  const validate = async (trusted: boolean) => {
     const { state } = await source.loadStatus();
+    const approval = snapshot.projectTrusted && hasTrustRequiringProjectResources(cwd) ? " --approve" : "";
     if (state === "completed" || state === "stopped") throw new Error(`Run ${id} is ${state} and cannot be resumed or retried; launch a new run`);
-    if (action === "resume" && state === "failed") throw new Error(`Run ${id} failed. Use piewf retry ${id}`);
-    if (action === "retry" && state !== "failed") throw new Error(`Run ${id} is ${state}; only failed runs can be retried. Use piewf resume ${id}`);
+    if (action === "resume" && state === "failed") throw new Error(`Run ${id} failed. Use piewf retry ${id}${approval}`);
+    if (action === "retry" && state !== "failed") throw new Error(`Run ${id} is ${state}; only failed runs can be retried. Use piewf resume ${id}${approval}`);
+    if (snapshot.projectTrusted === false && trustOverride === true) throw new Error("The original run did not allow project resources. Recover without --approve.");
+    if (approval && !trusted) throw new Error(`This run needs fresh project approval. Use piewf ${action} ${id} --approve if you trust this project.`);
   };
-  return withWorkflowRuntime({ ...options, adoption: { sessionId, validate }, ...(trustOverride !== undefined ? { trustOverride } : {}) }, async (runtime, context) => {
+  return withWorkflowRuntime({ ...options, adoption: { sessionId, validate, ...(snapshot.projectTrusted === undefined ? {} : { projectTrusted: snapshot.projectTrusted }) }, ...(trustOverride !== undefined ? { trustOverride } : {}) }, async (runtime, context) => {
     const summary = await source.loadSummary();
     const completed = new Set(summary.replayablePaths);
     const remaining = summary.incompletePaths.filter((path) => !completed.has(path));
     options.stderr(`${action === "retry" ? "Retrying" : "Resuming"} run ${id} (adopted original session ${sessionId}): ${String(completed.size)} completed, ${String(remaining.length)} known remaining operations.\n`);
     const host = runtime.host;
+    const retryTool = runtime.retryTool;
     if (!host) throw new Error(incompatibleHost);
     return foreground(runtime, options, async (signal, update) => {
       if (signal.aborted) throw new Error("Workflow recovery cancelled");
       if (action === "resume") return host.resumeHeadless(id, context, signal, budget, approveBudget, update);
-      const result = await runtime.retryTool.execute(randomUUID(), { runId: id, foreground: true }, signal, update, context);
+      if (!retryTool) throw new Error(incompatibleHost);
+      const result = await retryTool.execute(randomUUID(), { runId: id, foreground: true }, signal, update, context);
       return result.details;
     });
   });
@@ -970,5 +984,12 @@ export async function runCli(args: readonly string[], options: CliOptions = {}, 
 }
 
 if (process.argv[1] && sameFilesystemPath(fileURLToPath(import.meta.url), process.argv[1])) {
-  process.exitCode = await runCli(process.argv.slice(2));
+  const args = process.argv.slice(2);
+  process.exitCode = await runCli(args);
+  if (["run", "resume", "retry"].includes(args[0] ?? "")) {
+    // The host has shut down and released its lease. Do not stay alive for timers or sockets
+    // left behind by a registered function that ignored cancellation.
+    await Promise.all([process.stdout, process.stderr].map((stream) => new Promise<void>((resolve) => { stream.write("", () => { resolve(); }); })));
+    process.exit(process.exitCode);
+  }
 }

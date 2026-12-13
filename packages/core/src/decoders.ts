@@ -476,6 +476,8 @@ export function decodeLaunchSnapshot(value: unknown): LaunchSnapshot | undefined
   if (!object(value) || typeof value.script !== "string") return undefined;
   const identityVersion = optionalNumber(value.identityVersion);
   const launchMode = value.launchMode;
+  const projectTrusted = value.projectTrusted;
+  const workflowFunctions = value.workflowFunctions === undefined ? undefined : decodeStringArray(value.workflowFunctions);
   const args = decodeJsonValue(value.args);
   const metadata = decodeWorkflowMetadata(value.metadata);
   const settings = decodeWorkflowSettings(value.settings);
@@ -488,10 +490,13 @@ export function decodeLaunchSnapshot(value: unknown): LaunchSnapshot | undefined
   const tools = decodeStringArray(value.tools);
   const agentConfigurations = decodeRecord(value.agentConfigurations, decodePreparedAgentConfiguration);
   const schemas = decodeArray(value.schemas, decodeJsonObject);
+  if (projectTrusted !== undefined && typeof projectTrusted !== "boolean" || value.workflowFunctions !== undefined && !workflowFunctions) return undefined;
   if (identityVersion !== LAUNCH_SNAPSHOT_IDENTITY_VERSION || launchMode !== undefined && !isLaunchMode(launchMode) || args === undefined || !metadata || !settings || value.settingsSources !== undefined && !settingsSources || value.budget !== undefined && !budget || settingsPath === INVALID_PERSISTED_VALUE || value.modelAliases !== undefined && !modelAliases || value.phases !== undefined && !phases || !models || !tools || !agentConfigurations || !schemas) return undefined;
   return {
     identityVersion: LAUNCH_SNAPSHOT_IDENTITY_VERSION,
     ...(launchMode === undefined ? {} : { launchMode }),
+    ...(projectTrusted === undefined ? {} : { projectTrusted }),
+    ...(workflowFunctions === undefined ? {} : { workflowFunctions }),
     script: value.script,
     args,
     metadata,

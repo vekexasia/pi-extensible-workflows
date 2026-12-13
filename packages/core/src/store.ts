@@ -360,13 +360,14 @@ export class RunStore {
     return [...operations.values()].map((operation) => structuredClone(operation));
   }
 
-  async awaitCheckpoint(checkpoint: AwaitingCheckpoint): Promise<boolean | undefined> {
+  async awaitCheckpoint(checkpoint: AwaitingCheckpoint, recordPending = true): Promise<boolean | undefined> {
     const replayed = await this.replay(checkpoint.path);
     if (replayed) {
       const result = decodeBooleanCheckpointResult(replayed.value);
       if (result === undefined) throw new WorkflowError("RESUME_INCOMPATIBLE", "Persisted checkpoint result is invalid");
       return result;
     }
+    if (!recordPending) return undefined;
     return this.updateJournal((journal) => {
       const completed = journal.completed[checkpoint.path];
       if (completed) {

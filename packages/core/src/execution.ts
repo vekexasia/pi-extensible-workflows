@@ -482,6 +482,7 @@ function shellProcessKill(child: ChildProcess): void {
 }
 export function executeShellCommand(command: string, options: ShellOptions, signal: AbortSignal, cwd = process.cwd()): Promise<ShellResult> {
   return new Promise((resolve, reject) => {
+    if (signal.aborted) { reject(new WorkflowError("CANCELLED", "Workflow cancelled")); return; }
     let child: ChildProcess;
     try { child = spawn(command, { shell: true, cwd, env: { ...process.env, ...(options.env ?? {}) }, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] }); }
     catch (error) { reject(new WorkflowError("SHELL_FAILED", errorText(error))); return; }
@@ -504,7 +505,7 @@ export function executeShellCommand(command: string, options: ShellOptions, sign
       shellProcessKill(child);
       reject(error);
     };
-    const onAbort = () => { failShell(new WorkflowError("CANCELLED", "Workflow cancelled")); };
+    const onAbort = () => { shellProcessKill(child); };
     const capture = (target: "stdout" | "stderr", chunk: Buffer) => {
       if (settled) return;
       outputBytes += chunk.byteLength;
@@ -526,7 +527,6 @@ export function executeShellCommand(command: string, options: ShellOptions, sign
       try { encodedRpcResult(Number.MAX_SAFE_INTEGER, result); } catch (error) { reject(error instanceof WorkflowError ? error : new WorkflowError("RPC_LIMIT_EXCEEDED", errorText(error))); return; }
       resolve(result);
     });
-    if (signal.aborted) { onAbort(); return; }
     signal.addEventListener("abort", onAbort, { once: true });
     if (options.timeoutMs !== undefined) timeout = setTimeout(() => { timedOut = true; shellProcessKill(child); }, options.timeoutMs);
   });

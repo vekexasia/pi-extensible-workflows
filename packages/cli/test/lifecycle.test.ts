@@ -8,6 +8,9 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { createLaunchSnapshot, DEFAULT_SETTINGS, RunStore } from "pi-extensible-workflows";
 import { fixture, printedRunId, runIsolatedCli, startCli, waitFor, writeIsolatedCli } from "./workflow-cli-fixture.js";
 
+// The crash kills the CLI's timeout. The detached shell must also have its own exit condition.
+const boundedRelease = 'i=0; until test -f release; do i=$((i+1)); test $i -lt 240 && test -d "$PWD" || exit 1; sleep 0.05; done';
+
 for (const signal of ["SIGINT", "SIGKILL"] as const) {
   void test(`resume takes over after ${signal}, preserving the run ID and replaying completed work`, async (t) => {
     const paths = fixture();
@@ -19,7 +22,7 @@ for (const signal of ["SIGINT", "SIGKILL"] as const) {
     }
     writeFileSync(join(paths.cwd, "workflow.js"), `
       await shell("printf x >> counter");
-      await shell("printf x >> entered; until test -f release; do sleep 0.05; done", { timeoutMs: 12000 });
+      await shell(${JSON.stringify(`printf x >> entered; ${boundedRelease}`)}, { timeoutMs: 12000 });
       return "resumed";
     `);
     const first = startCli(paths, ["run", "--script", "workflow.js", "--approve"]);
@@ -84,7 +87,7 @@ void test("retry refuses a live owner, then takes over a dead lease but refuses 
   t.after(() => { rmSync(paths.root, { recursive: true, force: true }); });
   // Use a registered function for the first failure: unsuccessful functions are not journaled.
   const definition = `cliRetryOwner: { description: "Fail once", input: { type: "object", additionalProperties: false }, output: { type: "string" }, run: async (_input, context) => { const fs = await import("node:fs/promises"); const { join } = await import("node:path"); const marker = join(context.run.cwd, "retry-ready"); try { await fs.writeFile(marker, "", { flag: "wx" }); } catch (error) { if (error.code === "EEXIST") return "retry"; throw error; } throw new Error("first failure"); } }`;
-  writeFileSync(join(paths.cwd, "workflow.js"), `await shell("printf x >> counter"); await cliRetryOwner({}); await shell("touch entered; until test -f release; do sleep 0.05; done", { timeoutMs: 12000 }); return "done";`);
+  writeFileSync(join(paths.cwd, "workflow.js"), `await shell("printf x >> counter"); await cliRetryOwner({}); await shell(${JSON.stringify(`touch entered; ${boundedRelease}`)}, { timeoutMs: 12000 }); return "done";`);
   const first = runIsolatedCli(paths, definition, ["run", "--script", "workflow.js", "--approve"]);
   assert.equal(first.status, 1, first.stderr);
   const source = printedRunId(first.stderr);
@@ -158,4 +161,29 @@ void test("retry preserves a retention-eligible source during slow recovery prep
   assert.equal(readFileSync(join(store.directory, "journal.json"), "utf8"), journal);
   const child = new RunStore(paths.cwd, sessionId, printedRunId(result.stderr), paths.root);
   assert.equal((await child.load()).run.parentRunId, id);
+});
+
+void test("a configured workflow extension without lifecycle controls still runs ordinary workflows", async (t) => {
+  const paths = fixture();
+  t.after(() => { rmSync(paths.root, { recursive: true, force: true }); });
+  const extension = fileURLToPath(new URL("../../../core/dist/src/index.js", import.meta.url));
+  const configured = join(paths.agentDir, "configured-host.mjs");
+  writeFileSync(configured, `
+    import workflowExtension from ${JSON.stringify(extension)};
+    export default function (pi) {
+      workflowExtension({ ...pi, registerTool(definition) {
+        const copy = { ...definition };
+        for (const symbol of Object.getOwnPropertySymbols(copy)) delete copy[symbol];
+        if (copy.name !== "workflow_retry") pi.registerTool(copy);
+      } });
+    }
+  `);
+  writeFileSync(join(paths.agentDir, "settings.json"), JSON.stringify({ extensions: [configured] }));
+  writeFileSync(join(paths.cwd, "workflow.js"), "return 42;");
+  const launched = await startCli(paths, ["run", "--script", "workflow.js"]).done;
+  assert.equal(launched.code, 0, launched.stderr);
+  assert.equal(launched.stdout, "42\n");
+  const recovery = await startCli(paths, ["resume", printedRunId(launched.stderr)]).done;
+  assert.equal(recovery.code, 1, recovery.stderr);
+  assert.match(recovery.stderr, /does not support CLI lifecycle controls/);
 });

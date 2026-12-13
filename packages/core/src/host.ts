@@ -601,7 +601,7 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
     let registered = () => undefined;
     const starting = new Promise<void>((resolve) => { registered = () => { order.starting.delete(starting); resolve(); }; });
     order.starting.add(starting);
-    await order.phase;
+    await lifecycle.waitForPhase(order.phase);
     await lifecycle.enter().catch((error: unknown) => { registered(); throw error; });
     return registered;
   };
@@ -611,7 +611,7 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
       const order = phaseOrder(store);
       const prior = order.phase;
       const entered = [...order.starting];
-      const applied = (async () => { await prior; await Promise.all(entered); await applyPhase(phase); })();
+      const applied = (async () => { await lifecycle.waitForPhase(prior.then(() => Promise.all(entered))); await applyPhase(phase); })();
       order.phase = applied.then(() => undefined, () => undefined);
       await applied;
     };
@@ -680,6 +680,7 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
       try {
         const cwd = identity.worktreeOwner ? (await persistWorktree(store, metadata, identity.worktreeOwner)).cwd : store.cwd;
         const result = await executeShellCommand(command, options, signal, cwd);
+        if (signal.aborted) fail("CANCELLED", "Workflow cancelled");
         if (!jsonValue(result)) fail("SHELL_FAILED", "Shell result is not JSON-compatible");
         await store.complete(path, result);
         return result;
@@ -953,14 +954,25 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
     backgroundCheckpointDeliveries.add(key);
     deliver(pi, `Workflow ${workflowName} checkpoint ${checkpoint.name}: ${checkpoint.prompt}\nContext: ${JSON.stringify(checkpoint.context)}\nRespond with workflow_respond.`, !shuttingDown);
   };
-  const checkpointBridge = (runId: string, store: RunStore, metadata: WorkflowMetadata, foreground: boolean | (() => boolean), ui?: { select?: (prompt: string, options: string[]) => Promise<string | undefined> }, headless = false) => {
+  const checkpointBridge = (runId: string, store: RunStore, metadata: WorkflowMetadata, foreground: boolean | (() => boolean), ui?: { select?: (prompt: string, options: string[]) => Promise<string | undefined> }, headless = false, recovering = false) => {
     const checkpointCounters = new Map<string, number>();
     const isForeground = () => typeof foreground === "function" ? foreground() : foreground;
     return async (raw: Readonly<Record<string, JsonValue>>, signal: AbortSignal): Promise<boolean> => {
       const input = validateCheckpoint(raw);
       const label = nextNamedOccurrence(checkpointCounters, input.name);
       const path = operationPath("checkpoint", label);
-      if (headless) fail("RESUME_INCOMPATIBLE", "Headless CLI checkpoints are unsupported");
+      if (headless) {
+        const run = runs.get(runId);
+        if (!run) fail("CANCELLED", "Workflow cancelled");
+        await run.lifecycle.enter();
+        try {
+          if (signal.aborted) fail("CANCELLED", "Workflow cancelled");
+          const answer = await store.awaitCheckpoint({ ...input, name: label, path }, recovering);
+          if (answer !== undefined) return answer;
+          if (recovering) fail("CHECKPOINT_REQUIRES_UI", `Checkpoint ${label} needs a decision. Open the original Pi session and use /workflow to continue and answer it.`);
+          fail("RESUME_INCOMPATIBLE", "Headless CLI checkpoints are unsupported");
+        } finally { await run.lifecycle.leave(); }
+      }
       if (isForeground() && !ui?.select) fail("RESUME_INCOMPATIBLE", "Foreground checkpoints require UI");
       const alreadyAwaiting = (await store.awaitingCheckpoints()).some((checkpoint) => checkpoint.path === path);
       const replayed = await store.awaitCheckpoint({ ...input, name: label, path });
@@ -1098,6 +1110,12 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
   const activeSnapshotTools = (tools: readonly string[], active: ReadonlySet<string> | "session") => active === "session"
     ? new Set(tools.filter((tool) => reachableTools(pi).includes(tool) && tool !== "workflow_catalog"))
     : new Set(tools.filter((tool) => active.has(tool) || tool === "workflow_catalog"));
+  const validateRecoveryCapabilities = (snapshot: Readonly<LaunchSnapshot>, trustedProject: boolean): void => {
+    if (snapshot.projectTrusted === false && trustedProject) fail("RESUME_INCOMPATIBLE", "The original run did not allow project resources. Recover without project approval.");
+    const globals = registry.globals();
+    const unavailable = snapshot.workflowFunctions?.filter((name) => !Object.hasOwn(globals, name));
+    if (unavailable?.length) fail("RESUME_INCOMPATIBLE", `Required workflow functions are unavailable: ${unavailable.join(", ")}. Restore the original extensions and their project approval if needed.`);
+  };
   const resumeLaunchPrologue = async (input: {
     snapshot: Readonly<LaunchSnapshot>;
     cwd: string;
@@ -1111,6 +1129,7 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
     blockedAliasTargets?: Readonly<Record<string, string>>;
     withPreflight: boolean;
   }) => {
+    if (input.withPreflight) validateRecoveryCapabilities(input.snapshot, input.trustedProject);
     const active = new Set(reachableTools(pi).filter((tool) => !INTERNAL_WORKFLOW_TOOLS.includes(tool)));
     const missing = input.snapshot.tools.filter((tool) => tool !== "workflow_catalog").find((tool) => !active.has(tool));
     if (missing) throw new WorkflowError("RESUME_INCOMPATIBLE", `Required tool is unavailable: ${missing}`);
@@ -1165,6 +1184,7 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
           const schema = object(options.outputSchema) ? options.outputSchema : undefined;
           const sessionPath = identity.handle !== undefined && identity.turn !== undefined ? await handleTurnInput(store, identity.handle, identity.turn) : undefined;
           const continuity = identity.handle === undefined ? undefined : sessionPath ? "continued" as const : "fresh" as const;
+          if (agentSignal.aborted) fail("CANCELLED", "Workflow cancelled");
           return { spawned: scheduler.spawn(runId, prompt, { label, ...(requestedLabel ? { requestedLabel } : {}), ...(identity.parentBreadcrumb ? { parentBreadcrumb: identity.parentBreadcrumb } : {}), cwd: agentCwd, tools, ...(skills ? { skills } : {}), ...(extensions ? { extensions } : {}), ...worktree, ...(model ? { model } : {}), ...(contextFiles ? { contextFiles } : {}), ...(schema ? { schema } : {}), ...(typeof options.retries === "number" ? { retries: options.retries } : {}), ...(positiveInteger(options.timeoutMs) || options.timeoutMs === null ? { timeoutMs: options.timeoutMs } : {}), ...(sessionPath ? { sessionPath } : {}), ...(continuity ? { continuity } : {}), agentOptions: options, agentIdentity: identity, configuration }) };
         });
         registered();
@@ -1174,14 +1194,16 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
         if (agentSignal.aborted) cancel(); else agentSignal.addEventListener("abort", cancel, { once: true });
         const outcome = await spawned.result.finally(() => { agentSignal.removeEventListener("abort", cancel); });
         if (!outcome.ok) throw new WorkflowError(outcome.error.code as WorkflowErrorCode, outcome.error.message);
-        await store.complete(path, outcome.value);
-        scheduler.releaseResult(spawned.id);
+        try {
+          if (agentSignal.aborted) fail("CANCELLED", "Workflow cancelled");
+          await store.complete(path, outcome.value);
+        } finally { scheduler.releaseResult(spawned.id); }
         return outcome.value;
       } finally { registered(); await lifecycle.leave(); }
     };
   };
   const recovery = createWorkflowRecovery({
-    pi, home, runs, scheduler, eventPublisher, persistRunState, projectTrusted, resumeHostContext, ensureSessionLease, coordinateRunMutation, createAgentExecutor, activeSnapshotTools, frozenResourcePolicy, resolveLaunchPrologue: resumeLaunchPrologue, workflowAgentHandler, shellForRun, toolForRun, resolveWorktree, checkpointBridge, phaseBridge, logBridge, lifecycleFor, createProviderErrorRecovery, cleanupTerminalRun, deliver: (content) => { deliver(pi, content, !shuttingDown); }, deliverTerminal: deliveryController.deliverTerminal, trackDelivery: deliveryController.trackDelivery, workflowToolUpdate, registry, modelSpec,
+    pi, home, runs, scheduler, eventPublisher, persistRunState, projectTrusted, resumeHostContext, ensureSessionLease, coordinateRunMutation, createAgentExecutor, activeSnapshotTools, frozenResourcePolicy, validateRecoveryCapabilities, resolveLaunchPrologue: resumeLaunchPrologue, workflowAgentHandler, shellForRun, toolForRun, resolveWorktree, checkpointBridge, phaseBridge, logBridge, lifecycleFor, createProviderErrorRecovery, cleanupTerminalRun, deliver: (content) => { deliver(pi, content, !shuttingDown); }, deliverTerminal: deliveryController.deliverTerminal, trackDelivery: deliveryController.trackDelivery, workflowToolUpdate, registry, modelSpec,
   });
   const resumeSelectedWorkflow = async (runId: string, foreground: boolean, context: unknown, budgetPatch?: unknown): Promise<{ workflowName: string; state: "running" | "completed" | "awaiting_approval"; attached: boolean; value?: JsonValue }> => {
     const run = runs.get(runId);
@@ -1434,7 +1456,7 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
       const store = new RunStore(ctx.cwd, ctx.sessionManager.getSessionId(), runId, home);
       const parentRunId = params.parentRunId;
       const snapshotModels = [...new Set([rootModelName, ...checked.referenced.models])];
-      const snapshot = createLaunchSnapshot({ script, args, metadata: checked.metadata, launchMode: params.foreground ? "foreground" : "background", settings, settingsPath, settingsSources: { ...launch.resolution.sources, concurrency: params.concurrency === undefined ? launch.resolution.sources.concurrency : "per-run options" }, ...(Object.keys(modelAliases).length ? { modelAliases } : {}), ...(budget ? { budget } : {}), ...(checked.referenced.phases.length ? { phases: checked.referenced.phases } : {}), models: snapshotModels, tools: rootTools, agentConfigurations: {}, schemas: checked.schemas });
+      const snapshot = createLaunchSnapshot({ script, args, metadata: checked.metadata, projectTrusted: trustedProject, workflowFunctions: Object.keys(registry.globals()), launchMode: params.foreground ? "foreground" : "background", settings, settingsPath, settingsSources: { ...launch.resolution.sources, concurrency: params.concurrency === undefined ? launch.resolution.sources.concurrency : "per-run options" }, ...(Object.keys(modelAliases).length ? { modelAliases } : {}), ...(budget ? { budget } : {}), ...(checked.referenced.phases.length ? { phases: checked.referenced.phases } : {}), models: snapshotModels, tools: rootTools, agentConfigurations: {}, schemas: checked.schemas });
       const budgetRuntime = new WorkflowBudgetRuntime(budget);
       const initialBudget = budgetRuntime.snapshot();
       const createRun = () => { assertLaunchActive(); return store.create({ id: runId, workflowName: checked.metadata.name, cwd: ctx.cwd, sessionId: ctx.sessionManager.getSessionId(), state: "running", ...(parentRunId !== undefined ? { parentRunId } : {}), agents: [], agentSessions: [], delivery: params.foreground ? { mode: "foreground", state: "attached", toolCallId } : { mode: "background", state: "pending" }, ...(budget ? { budget } : {}), budgetVersion: 1, ...initialBudget }, snapshot); };
@@ -1495,6 +1517,7 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
         await scheduler.flush(runId);
         const typed = error instanceof WorkflowError ? error : new WorkflowError("INTERNAL_ERROR", String(error));
         if (!isExternallyEndedRunState(lifecycle.state)) await lifecycle.terminal(typed.code === "CANCELLED" ? "stopped" : typed.code === "BUDGET_EXHAUSTED" ? "budget_exhausted" : "failed", typed.code);
+        if (headless) await lifecycle.idle();
         const persisted = await persistRunState(store, checked.metadata, (current) => persistedFailure({ ...current, ...budgetRuntime.snapshot() }, typed));
         const ended = lifecycle.state;
         const state = isExternallyEndedRunState(ended) ? ended : "failed";
