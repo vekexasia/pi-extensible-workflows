@@ -266,8 +266,9 @@ function sandboxBinding(name: string): boolean {
 }
 
 // Only credit unconditional initialization before code that can run workflow expressions
-// (including helper bodies) ahead of the writes. Awaited host calls with static arguments do not run such code.
-function initializedLegacyGlobals(body: readonly acorn.AnyNode[], free: ReadonlySet<object>, implicitWrites: ReadonlySet<object>): Set<string> {
+// (including helper bodies) ahead of the writes. Awaited host calls with static arguments
+// cannot run helpers, but their callees must still be available at the time of the call.
+function initializedLegacyGlobals(body: readonly acorn.AnyNode[], free: ReadonlySet<object>, implicitWrites: ReadonlySet<object>, required: Set<string>): Set<string> {
   const initialized = new Set<string>();
   const inert = (node: acorn.AnyNode) => node.type === "ArrowFunctionExpression" || node.type === "FunctionExpression" || staticValue(node).known;
   for (const statement of body) {
@@ -278,7 +279,10 @@ function initializedLegacyGlobals(body: readonly acorn.AnyNode[], free: Readonly
     if (expression.type === "AwaitExpression" && expression.argument.type === "CallExpression") {
       const { callee, arguments: args } = expression.argument;
       if (callee.type === "Identifier" && free.has(callee) && !initialized.has(callee.name) &&
-        (callee.name === "shell" || !sandboxBinding(callee.name)) && args.every((arg) => staticValue(arg).known)) continue;
+        (callee.name === "shell" || !sandboxBinding(callee.name)) && args.every((arg) => staticValue(arg).known)) {
+        if (callee.name !== "shell") required.add(callee.name);
+        continue;
+      }
     }
     if (expression.type !== "AssignmentExpression" || expression.operator !== "=" || !inert(expression.right)) break;
     const { left } = expression;
@@ -301,10 +305,10 @@ export function scriptWorkflowFunctionReferences(script: string, names?: readonl
   if (!candidates) for (const variable of scope.globalScope?.implicit.variables ?? []) {
     for (const def of variable.defs) if (def.type === "ImplicitGlobalVariable" && free.has(def.name)) implicitWrites.add(def.name);
   }
+  const referenced = new Set<string>();
   const wrapper = program.body[0];
   const initialized = !candidates && wrapper?.type === "ExpressionStatement" && wrapper.expression.type === "ArrowFunctionExpression" && wrapper.expression.body.type === "BlockStatement"
-    ? initializedLegacyGlobals(wrapper.expression.body.body, free, implicitWrites) : undefined;
-  const referenced = new Set<string>();
+    ? initializedLegacyGlobals(wrapper.expression.body.body, free, implicitWrites, referenced) : undefined;
   const record = (name: string, access: acorn.AnyNode | undefined) => {
     if (access?.type === "UnaryExpression" && access.operator === "typeof") return;
     if (candidates ? candidates.has(name) : !sandboxBinding(name) && (!initialized?.has(name) || access?.type === "UnaryExpression" && access.operator === "delete")) referenced.add(name);

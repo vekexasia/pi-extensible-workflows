@@ -91,9 +91,13 @@ for (const [binding, script] of [
   }
 }
 
-for (const [dependency, body, guidance] of [
-  ["a conditional global assignment", "if (args && args.mock) projectOnly = () => true; return await projectOnly({});", /Required workflow functions are unavailable: projectOnly/],
-  ["a computed global lookup", "return await globalThis[args.function]({});", /Cannot verify workflow function dependencies/],
+const marker = 'await shell("touch recovery-started");';
+const missingProjectFunction = /Required workflow functions are unavailable: projectOnly/;
+for (const [dependency, script, guidance] of [
+  ["a conditional global assignment", `${marker} if (args && args.mock) projectOnly = () => true; return await projectOnly({});`, missingProjectFunction],
+  ["a call before a global assignment", "await projectOnly({}); projectOnly = () => 1; return 1;", missingProjectFunction],
+  ["a call after a shell operation before a global assignment", `${marker} await projectOnly({}); projectOnly = () => 1; return 1;`, missingProjectFunction],
+  ["a computed global lookup", `${marker} return await globalThis[args.function]({});`, /Cannot verify workflow function dependencies/],
 ] as const) {
   for (const action of ["resume", "retry"] as const) {
     void test(`${action} refuses a legacy run with ${dependency} before execution`, async (t) => {
@@ -102,7 +106,6 @@ for (const [dependency, body, guidance] of [
       const id = randomUUID();
       const sessionId = SessionManager.inMemory(paths.cwd).getSessionId();
       const state = action === "resume" ? "interrupted" : "failed";
-      const script = `await shell("touch recovery-started"); ${body}`;
       await new RunStore(paths.cwd, sessionId, id, paths.root).create({ id, workflowName: "legacy", cwd: paths.cwd, sessionId, state, agents: [], agentSessions: [] }, createLaunchSnapshot({ script, args: { function: "projectOnly" }, metadata: { name: "legacy" }, launchMode: "foreground", settings: DEFAULT_SETTINGS, models: ["openai/gpt"], tools: [], agentConfigurations: {}, schemas: [] }));
       const result = await startCli(paths, [action, id]).done;
       assert.equal(result.code, 1, result.stderr);
