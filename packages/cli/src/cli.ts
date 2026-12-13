@@ -408,6 +408,7 @@ async function createWorkflowRuntime(options: WorkflowIo, shutdownHandlers: Shut
   const { session } = await createAgentSessionFromServices({ services, sessionManager: SessionManager.inMemory(cwd, options.adoption ? { id: options.adoption.sessionId } : undefined) });
   shutdownHandlers.unshift(async () => { try { await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }); } finally { session.dispose(); } });
   if (options.adoption) {
+    host?.adoptSession();
     await host?.ensureSessionLease(cwd, session.sessionManager.getSessionId());
     await options.adoption.validate();
   }

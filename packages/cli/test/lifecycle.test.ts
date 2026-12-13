@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -135,4 +135,27 @@ void test("resume enforces retained budget usage and explicit approval in a new 
   assert.equal(approved.code, 0, approved.stderr);
   assert.equal(approved.stdout, "42\n");
   assert.equal(printedRunId(approved.stderr), id);
+});
+
+void test("retry preserves a retention-eligible source during slow recovery preparation", async (t) => {
+  const paths = fixture();
+  t.after(() => { rmSync(paths.root, { recursive: true, force: true }); });
+  const id = randomUUID();
+  const sessionId = SessionManager.inMemory(paths.cwd).getSessionId();
+  const store = new RunStore(paths.cwd, sessionId, id, paths.root);
+  await store.create({ id, workflowName: "retained", cwd: paths.cwd, sessionId, state: "failed", agents: [], agentSessions: [] }, createLaunchSnapshot({ script: "return 42;", args: null, metadata: { name: "retained" }, launchMode: "foreground", settings: DEFAULT_SETTINGS, models: ["openai/gpt"], tools: [], agentConfigurations: {}, schemas: [] }));
+  await store.complete("saved-operation", "saved");
+  const journal = readFileSync(join(store.directory, "journal.json"), "utf8");
+  utimesSync(join(store.directory, "state.json"), new Date(0), new Date(0));
+  writeFileSync(join(paths.agentDir, "pi-extensible-workflows", "settings.json"), JSON.stringify({ retention: { olderThanDays: 1 } }));
+  const script = writeIsolatedCli(paths, "", ["retry", id, "--approve"]);
+  const code = readFileSync(script, "utf8").replace("functions: {  }", 'functions: {}, modelAliases: { slow: { resolve: async () => { await new Promise(resolve => setTimeout(resolve, 500)); return "openai/gpt-4o"; } } }');
+  writeFileSync(script, code);
+  const result = await startCli(paths, [], script).done;
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout, "42\n");
+  assert.equal((await store.load()).run.state, "failed");
+  assert.equal(readFileSync(join(store.directory, "journal.json"), "utf8"), journal);
+  const child = new RunStore(paths.cwd, sessionId, printedRunId(result.stderr), paths.root);
+  assert.equal((await child.load()).run.parentRunId, id);
 });

@@ -315,6 +315,7 @@ export function widgetAgentsOpener(open: (ctx: ExtensionContext, key: string) =>
 interface HeadlessWorkflowHost {
   ensureSessionLease(cwd: string, sessionId: string): Promise<void>;
   ready(): Promise<void> | undefined;
+  adoptSession(): void;
   resumeHeadless(runId: string, context: unknown, signal: AbortSignal, budget: JsonValue | undefined, approveBudget: boolean, update: NonNullable<WorkflowRunRecord["update"]>): Promise<unknown>;
   controlForeground(runId: string, action: "pause" | "cancel-pause" | "stop" | "interrupt"): Promise<void>;
 }
@@ -322,7 +323,7 @@ interface HeadlessWorkflowHost {
 const headlessWorkflowHost = Symbol.for("pi-extensible-workflows/headless-workflow-host-v1");
 export function getHeadlessWorkflowHost(definition: object): HeadlessWorkflowHost | undefined {
   const host: unknown = Reflect.get(definition, headlessWorkflowHost);
-  if (object(host) && typeof host.ensureSessionLease === "function" && typeof host.ready === "function" && typeof host.resumeHeadless === "function" && typeof host.controlForeground === "function") return host as unknown as HeadlessWorkflowHost;
+  if (object(host) && typeof host.ensureSessionLease === "function" && typeof host.ready === "function" && typeof host.adoptSession === "function" && typeof host.resumeHeadless === "function" && typeof host.controlForeground === "function") return host as unknown as HeadlessWorkflowHost;
   return undefined;
 }
 
@@ -1266,6 +1267,7 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
     await deliveryController.deliverTerminal(store, formatWorkflowFailureDeliveryFallback(run.workflowName, run.id, store.directory, error, run.state === "failed"), true);
   };
   let startup: Promise<void> | undefined;
+  let adoptingSession = false;
   pi.on("session_start", (_event, ctx) => (startup ??= restoreSession(ctx)));
   const restoreSession = async (ctx: ExtensionContext) => {
     try {
@@ -1313,8 +1315,9 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
       scheduler.restoreRun(runId, loaded.snapshot.settings.concurrency, loaded.snapshot.identityVersion === LAUNCH_SNAPSHOT_IDENTITY_VERSION ? await store.loadOwnership() : [], () => runs.get(runId)?.budget.checkAgentLaunch(), loaded.snapshot.settings.extensionSettings);
     }
     if (runIds.length > 0) getTrajectoryHost()?.autoAttach(trajectoryProvider, ctx);
-    // Retention is optional housekeeping; start it only after recovery stops reading terminal runs.
-    if (retention !== undefined) void retainTerminalRuns({ cwd: ctx.cwd, sessionId: ctx.sessionManager.getSessionId(), ...(home === undefined ? {} : { home }), allSessions: true, retention }).catch(() => undefined);
+    // An adopted session may still need a terminal source until its retry child exists.
+    // Defer optional housekeeping to a later ordinary session rather than race recovery.
+    if (retention !== undefined && !adoptingSession) void retainTerminalRuns({ cwd: ctx.cwd, sessionId: ctx.sessionManager.getSessionId(), ...(home === undefined ? {} : { home }), allSessions: true, retention }).catch(() => undefined);
     const resumeSelect = uiHostCapabilities(ctx.ui)?.select;
     if (ctx.hasUI && resumeSelect) {
       const interrupted = [...runs.values()].filter((r) => r.lifecycle.state === "interrupted");
@@ -1339,6 +1342,7 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
   // Local host controls for piewf. These are not registered as agent tools or exposed across processes.
   const localHost: HeadlessWorkflowHost = {
     ensureSessionLease,
+    adoptSession: () => { adoptingSession = true; },
     ready: () => startup,
     async resumeHeadless(runId: string, context: unknown, signal: AbortSignal, budget: JsonValue | undefined, approveBudget: boolean, update: NonNullable<WorkflowRunRecord["update"]>) {
       const run = runs.get(runId);
