@@ -1375,7 +1375,14 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
       const runContext = workflowRunContext(ctx.cwd, ctx.sessionManager.getSessionId(), runId, checked.metadata, args, runController.signal);
       const store = new RunStore(ctx.cwd, ctx.sessionManager.getSessionId(), runId, home);
       const parentRunId = params.parentRunId;
-      const snapshotModels = [...new Set([rootModelName, ...checked.referenced.models])];
+      // #411: persist the full validated available inventory, not only root +
+      // statically referenced models. Resume/recovery derive availableModels
+      // from snapshot.models when no live registry exists; a root-only
+      // snapshot then rejects every other catalog model as UNKNOWN_MODEL
+      // even though it resolved at launch. availableModels here is already
+      // the Pi auth/allowlist-filtered set (modelInventory), so unsafe or
+      // unavailable models stay excluded.
+      const snapshotModels = [...new Set([rootModelName, ...availableModels, ...checked.referenced.models])];
       const snapshot = createLaunchSnapshot({ script, args, metadata: checked.metadata, launchMode: params.foreground ? "foreground" : "background", settings, settingsPath, settingsSources: { ...launch.resolution.sources, concurrency: params.concurrency === undefined ? launch.resolution.sources.concurrency : "per-run options" }, ...(Object.keys(modelAliases).length ? { modelAliases } : {}), ...(budget ? { budget } : {}), ...(checked.referenced.phases.length ? { phases: checked.referenced.phases } : {}), models: snapshotModels, tools: rootTools, agentConfigurations: {}, schemas: checked.schemas });
       const budgetRuntime = new WorkflowBudgetRuntime(budget);
       const initialBudget = budgetRuntime.snapshot();

@@ -279,6 +279,27 @@ void test("registers the workflow tool, command, and conditional skill", async (
   await assert.rejects(tool.execute("id", { name: " ", script: "return true" }, new AbortController().signal, undefined, { model: { provider: "openai", id: "gpt" }, sessionManager: { getSessionId: () => "session" } }), (error: unknown) => error instanceof WorkflowError && error.code === "INVALID_METADATA");
   await assert.rejects(tool.execute("id", { script: "" }, undefined, undefined, { model: undefined }), (error: unknown) => error instanceof WorkflowError && error.code === "UNKNOWN_MODEL");
 });
+void test("#411 launch snapshot persists the full available inventory, not only root and referenced models", async () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-extensible-workflows-snapshot-models-"));
+  const tools: Array<{ name: string; execute: (...args: unknown[]) => Promise<unknown> }> = [];
+  workflowExtension(testExtensionApi({ registerTool(tool: (typeof tools)[number]) { tools.push(tool); }, registerCommand() {}, on() {}, getThinkingLevel: () => "medium", getActiveTools: () => ["workflow"] }), home);
+  const workflow = tools.find(({ name }) => name === "workflow");
+  assert.ok(workflow);
+  // Root is openai/gpt; anthropic/opus is catalog-known and available but NOT
+  // referenced by the script. google/unavailable is known-only (absent from
+  // getAvailable) and must stay out of the persisted snapshot.
+  const registry = {
+    getAll: () => [{ provider: "openai", id: "gpt" }, { provider: "anthropic", id: "opus" }, { provider: "google", id: "unavailable" }],
+    getAvailable: () => [{ provider: "openai", id: "gpt" }, { provider: "anthropic", id: "opus" }],
+  };
+  const context = { cwd: home, hasUI: false, model: { provider: "openai", id: "gpt", contextWindow: 1_000_000, maxTokens: 1_000 }, getContextUsage: () => ({ tokens: 0, contextWindow: 1_000_000 }), modelRegistry: registry, sessionManager: { getSessionId: () => "session" } };
+  const result = decodeTestToolResult(await workflow.execute("snapshot411", { name: "snapshot411", script: "return true;", foreground: true }, new AbortController().signal, undefined, context));
+  const runId = decodeTestRunDetails(result.details).runId;
+  const loaded = await new RunStore(home, "session", runId, home).load();
+  assert.equal(loaded.run.state, "completed");
+  assert.deepEqual([...loaded.snapshot.models].sort(), ["anthropic/opus", "openai/gpt"]);
+  assert.equal((loaded.snapshot.models as string[]).includes("google/unavailable"), false);
+});
 void test("workflow launches from a script file and snapshots its exact source", async () => {
   const home = mkdtempSync(join(tmpdir(), "pi-extensible-workflows-script-file-"));
   const script = "export const meta={name:'file-launch'}; return args.value;\r\n";
