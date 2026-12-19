@@ -268,11 +268,16 @@ export interface FakePi {
  * `fail` makes opening fail before the workspace exists (the cursor query) or after it was built (the terminal's start);
  * `context` adds fields to the command context (cwd, mode, sessionManager, ...).
  */
-export function fakePi(options: { columns?: number | undefined; rows?: number | undefined; signal?: AbortSignal | undefined; fail?: "cursor" | "start" | undefined; keybindings?: PiKeybindings | undefined; theme?: Theme | undefined; toolsExpanded?: boolean | undefined; context?: Readonly<Record<string, unknown>> | undefined } = {}): FakePi {
+export function fakePi(options: { columns?: number | undefined; rows?: number | undefined; signal?: AbortSignal | undefined; fail?: "cursor" | "start" | "host" | undefined; keybindings?: PiKeybindings | undefined; theme?: Theme | undefined; toolsExpanded?: boolean | undefined; context?: Readonly<Record<string, unknown>> | undefined } = {}): FakePi {
   const terminal = new FakeTerminal(options.columns ?? 120, options.rows ?? 20);
   if (options.fail === "start") terminal.failStart = new Error("terminal unavailable");
   const parent: string[] = [];
-  const parentTui = {
+  // fail "host": the TUI PiG 1.9.0 hands a Node extension's custom component (measured with a probe extension): no stop, start,
+  // renderNow or getShowHardwareCursor, and a terminal of columns and rows only.
+  const parentTui = options.fail === "host" ? {
+    width: terminal.columns, height: terminal.rows, terminal: { columns: terminal.columns, rows: terminal.rows },
+    requestRender() {}, setFocus() {}, showOverlay() {}, hideOverlay() {},
+  } as unknown as TUI : {
     terminal,
     getShowHardwareCursor: () => { if (options.fail === "cursor") throw new Error("no cursor"); return false; },
     stop(stopOptions?: { preserveScreen?: boolean }) { parent.push(`stop:${String(stopOptions?.preserveScreen)}`); },
@@ -371,7 +376,7 @@ export interface OpenOptions {
   /** The workspace's shutdown signal (AgentsWorkspaceOptions.shutdown). */
   shutdown?: AbortSignal;
   wrap?: number;
-  fail?: "cursor" | "start";
+  fail?: "cursor" | "start" | "host";
   listThrow?: Error;
   listGate?: Promise<void>;
   /** Goes to the workspace as options.changes. */

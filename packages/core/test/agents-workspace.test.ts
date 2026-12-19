@@ -686,6 +686,18 @@ void test("opening that fails before or after the workspace is built restores Pi
   assert.deepEqual(escaped, []);
 });
 
+void test("a host whose custom component gets no terminal to hand over refuses the workspace once and leaves its TUI alone", async (t) => {
+  timers(t);
+  const escaped = escapes(t);
+  const harness = await open(AGENTS(), { fail: "host" });
+  await harness.done;
+  assert.deepEqual(harness.parent, [], "neither stopped nor started: the host has no stop or start");
+  assert.deepEqual(harness.notified, ["error: agents workspace failed: this host does not hand an extension its terminal (ctx.ui.custom gives no stop, start or terminal.start), and the workspace needs it"]);
+  assert.equal(harness.exit, undefined);
+  assert.equal(harness.listCalls, 0, "nothing listed for a workspace that never opened");
+  assert.deepEqual(escaped, [], "nothing thrown out of the command");
+});
+
 void test("the refresh interval starts once the first list settled", async (t) => {
   timers(t);
   let release = (): void => undefined;
