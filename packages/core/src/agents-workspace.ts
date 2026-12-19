@@ -1290,6 +1290,13 @@ export const openAgentsWorkspace: OpenAgentsWorkspace = async (ctx, options) => 
         // Pi's fullscreen and display settings, as Pi's own fullscreen renderer and chat take them.
         const settings = SettingsManager.create(ctx.cwd, getAgentDir(), { projectTrusted: ctx.isProjectTrusted() });
         const match = (text: string): string => theme.bg("searchMatchBg", theme.fg("searchMatchText", text));
+        // A host whose custom component gets no terminal to hand over (PiG gives width, height, a terminal of columns and rows,
+        // requestRender, setFocus and the overlay calls) cannot show the workspace: refused here, before Pi's TUI is stopped, so leaving
+        // starts nothing that does not exist.
+        const host = parent as { readonly stop?: unknown; readonly start?: unknown; readonly renderNow?: unknown; readonly terminal?: { readonly start?: unknown } };
+        if (typeof host.stop !== "function" || typeof host.start !== "function" || typeof host.renderNow !== "function" || typeof host.terminal?.start !== "function") {
+          throw new Error("this host does not hand an extension its terminal (ctx.ui.custom gives no stop, start or terminal.start), and the workspace needs it");
+        }
         stopped = true;
         parent.stop({ preserveScreen: true });
         // pi-tui hands the terminal's input to the input listeners in the order they were added, and TuiAltScreen adds its own (the page

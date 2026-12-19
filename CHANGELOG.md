@@ -1,6 +1,10 @@
 # Changelog
 ## Unreleased
 
+### Fixes
+
+- `/agents` in a host whose custom components get no terminal of their own (PiG) says once that the agents workspace cannot open there, instead of throwing out of the command and taking down the extensions process with it.
+
 ## [6.4.0] - 2026-11-16
 
 **This minor version contains a breaking change.** Shipping it as 6.4.0 is an explicit operator choice, not a SemVer-compliant version. Read the breaking changes before upgrading.
